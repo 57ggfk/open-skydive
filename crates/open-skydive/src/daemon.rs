@@ -1,5 +1,6 @@
 use crate::{
-    frame::{EncodeSpec, FrameEncoding, FrameService},
+    action::{ActionRecord, ActionState},
+    frame::{EncodeSpec, FrameEncoding, FrameService, RawFrame},
     mcp::{JsonRpcRequest, failure, success},
     platform::ActionOperation,
     security::Gate,
@@ -10,6 +11,66 @@ use std::{
     sync::{Arc, mpsc},
     time::Duration,
 };
+
+/// Build the MCP `tools/call` result for one successful tool.
+///
+/// `screen_grab` returns the encoded frame exactly once, as an image content item;
+/// the pixel bytes are removed from the structured content so they never travel a
+/// second time. Every other tool returns its structured content as text.
+pub fn tool_result(name: &str, mut data: Value) -> Value {
+    if name == "screen_grab" {
+        let payload = data
+            .as_object_mut()
+            .and_then(|o| o.remove("payload_base64"))
+            .and_then(|v| v.as_str().map(str::to_owned))
+            .unwrap_or_default();
+        let mime = if data.get("encoding").and_then(Value::as_str) == Some("png") {
+            "image/png"
+        } else {
+            "image/jpeg"
+        };
+        json!({"content":[{"type":"image","data":payload,"mimeType":mime}],"structuredContent":data})
+    } else {
+        json!({"content":[{"type":"text","text":serde_json::to_string(&data).unwrap_or_default()}],"structuredContent":data})
+    }
+}
+
+/// Build the MCP `tools/call` result for a failed tool, preserving the exact code.
+pub fn tool_error(e: &SkydiveError) -> Value {
+    json!({"isError":true,"content":[{"type":"text","text":format!("{}: {}",e.code,e.message)}],"structuredContent":{"error":{"code":e.code.as_str(),"message":e.message.clone(),"retryable":e.retryable}}})
+}
+
+/// Map a non-DONE action record to the error the client sees.
+///
+/// The record's own code wins, so a stale target, a takeover and an injection
+/// failure stay distinguishable. Only a record without a usable code is generic.
+pub fn action_failure_code(record: &ActionRecord) -> ErrorCode {
+    record
+        .error_code
+        .as_deref()
+        .and_then(ErrorCode::parse)
+        .unwrap_or(ErrorCode::Internal)
+}
+
+/// Re-sample the display after the consent wait and before dispatch.
+///
+/// The screen was observed before the human decided; anything that changed while
+/// they were deciding must be observed now. An unchanged screen refreshes the
+/// verified timestamp without publishing a duplicate frame; a changed one refuses
+/// the action so the caller must re-observe and relocate the target.
+pub fn resample_after_consent(
+    frames: &mut FrameService,
+    raw: RawFrame,
+    now_mono_ms: u64,
+) -> Result<()> {
+    if frames.refresh_if_identical(raw, now_mono_ms)? {
+        return Ok(());
+    }
+    Err(SkydiveError::new(
+        ErrorCode::FrameExpired,
+        "screen changed during confirmation; re-observe and relocate",
+    ))
+}
 
 struct Session {
     sid: String,
@@ -64,30 +125,8 @@ impl Daemon {
                     .cloned()
                     .unwrap_or_else(|| json!({}));
                 match self.call(name, &args) {
-                    Ok(mut data) if name == "screen_grab" => {
-                        let payload = data
-                            .as_object_mut()
-                            .and_then(|o| o.remove("payload_base64"))
-                            .and_then(|v| v.as_str().map(str::to_owned))
-                            .unwrap_or_default();
-                        let mime = if data.get("encoding").and_then(Value::as_str) == Some("png") {
-                            "image/png"
-                        } else {
-                            "image/jpeg"
-                        };
-                        success(
-                            id,
-                            json!({"content":[{"type":"image","data":payload,"mimeType":mime}],"structuredContent":data}),
-                        )
-                    }
-                    Ok(data) => success(
-                        id,
-                        json!({"content":[{"type":"text","text":serde_json::to_string(&data).unwrap_or_default()}],"structuredContent":data}),
-                    ),
-                    Err(e) => success(
-                        id,
-                        json!({"isError":true,"content":[{"type":"text","text":format!("{}: {}",e.code,e.message)}],"structuredContent":{"error":{"code":e.code.as_str(),"message":e.message,"retryable":e.retryable}}}),
-                    ),
+                    Ok(data) => success(id, tool_result(name, data)),
+                    Err(e) => success(id, tool_error(&e)),
                 }
             }
             _ => failure(
@@ -423,12 +462,7 @@ impl Daemon {
                             let current = crate::windows::mono_ms();
                             if let ActionOperation::Click { target } = &operation {
                                 let fresh = p.screen_source().grab(&target.display_id)?;
-                                if !s.frames.refresh_if_identical(fresh, current)? {
-                                    return Err(SkydiveError::new(
-                                        ErrorCode::FrameExpired,
-                                        "screen changed during confirmation; re-observe and relocate",
-                                    ));
-                                }
+                                resample_after_consent(&mut s.frames, fresh, current)?;
                                 current_seq = s.frames.latest().map_or(current_seq, |f| f.seq);
                                 ratio = 0.0;
                             }
@@ -459,14 +493,9 @@ impl Daemon {
                                 context,
                                 Some(p.input_injector()),
                             )?;
-                            if record.status != crate::action::ActionState::Done {
-                                let code = record
-                                    .error_code
-                                    .as_deref()
-                                    .and_then(crate::types::ErrorCode::parse)
-                                    .unwrap_or(ErrorCode::Internal);
+                            if record.status != ActionState::Done {
                                 return Err(SkydiveError::new(
-                                    code,
+                                    action_failure_code(&record),
                                     "action did not complete; inspect action_status for exact outcome",
                                 ));
                             }
