@@ -24,4 +24,6 @@ Open Skydive 想做的是一个开源的实时电脑操作界面：让 AI agent 
 
 ## 许可证
 
-尚未确定，待选定。在选定之前，本仓库不包含 LICENSE 文件。
+本项目采用 [Apache License 2.0](LICENSE) 开源，许可证全文见仓库根目录的 [LICENSE](LICENSE) 文件。
+
+> 许可范围以 LICENSE 文件全文为准；本 README 的摘要不构成对许可证条款的修改。
