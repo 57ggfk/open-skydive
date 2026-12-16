@@ -206,6 +206,8 @@ fn reachable_codes() -> Vec<(String, &'static [&'static str])> {
             &[
                 "E_ELEMENT_STALE",
                 "E_ELEVATED_TARGET",
+                "E_PATH_UNAVAILABLE",
+                "E_TARGET_NOT_FOUND",
                 "E_REPEAT_BLOCKED",
                 "E_INJECT_FAILED",
             ],
@@ -219,6 +221,8 @@ fn reachable_codes() -> Vec<(String, &'static [&'static str])> {
                 "E_ELEMENT_STALE",
                 "E_ELEVATED_TARGET",
                 "E_SENSITIVE_TARGET",
+                "E_PATH_UNAVAILABLE",
+                "E_TARGET_NOT_FOUND",
                 "E_REPEAT_BLOCKED",
                 "E_INJECT_FAILED",
             ],

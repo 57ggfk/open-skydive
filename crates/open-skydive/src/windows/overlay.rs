@@ -10,8 +10,8 @@
 //! no protocol response can mint a `ConsentReceipt`: only a watcher signal can, and
 //! the watcher only produces one from real hardware input.
 use super::watcher::{
-    CARD_HEIGHT, CARD_MARGIN, CARD_WIDTH, CardBounds, ConsentSignal, InputWatcher, button_rects,
-    card_bounds, physical_event_seq, terminate_from_local_input,
+    CARD_HEIGHT, CARD_MARGIN, CARD_WIDTH, CardBounds, ConsentSignal, InputWatcher, arm_tray_menu,
+    button_rects, card_bounds, disarm_tray_menu,
 };
 use crate::platform::{OverlayCard, OverlaySurface};
 use crate::security::Gate;
@@ -27,26 +27,24 @@ use ::windows::Win32::UI::Shell::{
     NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use ::windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, GWL_EXSTYLE, GetClassNameW, GetCursorPos, GetWindowDisplayAffinity,
-    GetWindowLongW, GetWindowRect, GetWindowTextW, HMENU, HWND_TOPMOST, IsWindowVisible, LoadIconW,
-    MF_STRING, MSG, PM_REMOVE, PeekMessageW, RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE,
-    SWP_NOACTIVATE, SWP_SHOWWINDOW, SetForegroundWindow, SetWindowDisplayAffinity, SetWindowPos,
-    ShowWindow, TPM_LEFTALIGN, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, ULW_ALPHA,
-    UpdateLayeredWindow, WDA_EXCLUDEFROMCAPTURE, WM_COMMAND, WM_LBUTTONUP, WM_RBUTTONUP,
-    WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
-    WindowFromPoint,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWL_EXSTYLE, GetClassNameW,
+    GetCursorPos, GetWindowDisplayAffinity, GetWindowLongW, GetWindowRect, GetWindowTextW, HMENU,
+    HWND_TOPMOST, IsWindowVisible, LoadIconW, MSG, PM_REMOVE, PeekMessageW, RegisterClassExW,
+    SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetWindowDisplayAffinity,
+    SetWindowPos, ShowWindow, TranslateMessage, ULW_ALPHA, UpdateLayeredWindow,
+    WDA_EXCLUDEFROMCAPTURE, WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSEXW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WindowFromPoint,
 };
 use ::windows::core::PCWSTR;
 use serde_json::{Value, json};
-use std::cell::RefCell;
+
 use std::sync::Mutex;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 
 const CLASS_NAME: &str = "OpenSkydiveConsentOverlay";
 const TRAY_ID: u32 = 1;
 const TRAY_MESSAGE: u32 = 0x0400 + 1;
-const TRAY_STOP_ID: usize = 1;
+
 /// How long a UI command may wait for the UI thread before the caller fails closed.
 const UI_REPLY_TIMEOUT_MS: u64 = 2_000;
 const STOP_STATUS: &str =
@@ -87,6 +85,7 @@ struct UiReply {
 #[derive(Debug)]
 pub struct ConsentReceipt {
     generation: u64,
+    epoch: u64,
 }
 
 impl ConsentReceipt {
@@ -94,6 +93,7 @@ impl ConsentReceipt {
     fn from_signal(signal: ConsentSignal) -> Self {
         Self {
             generation: signal.generation(),
+            epoch: signal.epoch(),
         }
     }
 
@@ -385,7 +385,7 @@ impl WindowsOverlay {
             ));
         }
         self.gate
-            .approve_drive_from_overlay(InputOrigin::Human, true)?;
+            .approve_drive_from_overlay_at(InputOrigin::Human, true, Some(receipt.epoch))?;
         Ok(true)
     }
 }
@@ -455,19 +455,6 @@ fn countdown_text(card: &OverlayCard, now_mono_ms: u64) -> String {
     format!("Auto-deny in {remaining}s - the timer never extends this authorization")
 }
 
-/// What the window procedure needs from the UI thread.
-/// Physical-event count taken when the tray menu opened. A Stop command only counts
-/// when a physical event happened after that, so an injected click on the menu item
-/// cannot stop the session.
-#[derive(Clone, Copy)]
-struct UiContext {
-    menu_physical_floor: u64,
-}
-
-thread_local! {
-    static UI_CONTEXT: RefCell<Option<UiContext>> = const { RefCell::new(None) };
-}
-
 /// The UI thread owns the window for its whole life.
 fn ui_thread(commands: Receiver<UiCommand>, replies: Sender<UiReply>, ready: Sender<UiReply>) {
     let created = match create_window() {
@@ -485,11 +472,7 @@ fn ui_thread(commands: Receiver<UiCommand>, replies: Sender<UiReply>, ready: Sen
             return;
         }
     };
-    UI_CONTEXT.with(|slot| {
-        *slot.borrow_mut() = Some(UiContext {
-            menu_physical_floor: u64::MAX,
-        });
-    });
+
     if ready
         .send(UiReply {
             ok: true,
@@ -863,6 +846,7 @@ fn paint_card(
     origin_x: i32,
     origin_y: i32,
 ) -> std::result::Result<(), String> {
+    disarm_tray_menu();
     let mut surface = Surface::new()?;
     let inner_right = CARD_WIDTH - 16;
 
@@ -942,6 +926,7 @@ fn paint_status(
     origin_x: i32,
     origin_y: i32,
 ) -> std::result::Result<(), String> {
+    disarm_tray_menu();
     let surface = Surface::new()?;
     surface.text(
         text,
@@ -967,13 +952,7 @@ unsafe extern "system" fn wnd_proc(
         TRAY_MESSAGE => {
             let event = (lparam.0 & 0xFFFF) as u32;
             if event == WM_RBUTTONUP || event == WM_LBUTTONUP {
-                show_tray_menu(hwnd);
-            }
-            LRESULT(0)
-        }
-        WM_COMMAND => {
-            if (wparam.0 & 0xFFFF) == TRAY_STOP_ID {
-                handle_tray_stop(hwnd);
+                show_tray_stop_panel(hwnd);
             }
             LRESULT(0)
         }
@@ -982,62 +961,62 @@ unsafe extern "system" fn wnd_proc(
     }
 }
 
-fn show_tray_menu(hwnd: HWND) {
-    let floor = physical_event_seq();
-    UI_CONTEXT.with(|slot| {
-        if let Some(context) = slot.borrow_mut().as_mut() {
-            context.menu_physical_floor = floor;
-        }
-    });
+fn show_tray_stop_panel(hwnd: HWND) {
     let mut point = POINT::default();
     // SAFETY: `point` is a valid output buffer.
-    let _ = unsafe { GetCursorPos(&mut point) };
-    let label = super::display::wide("Stop - terminate this session");
-    // SAFETY: creating, showing and destroying a popup menu owned by this thread.
-    unsafe {
-        let _ = SetForegroundWindow(hwnd);
-        // `CreatePopupMenu` returns a Result in windows 0.58; without a menu there is
-        // nothing to click, and the Stop control simply stays unavailable.
-        let Ok(menu) = CreatePopupMenu() else {
-            return;
-        };
-        let _ = AppendMenuW(menu, MF_STRING, TRAY_STOP_ID, PCWSTR(label.as_ptr()));
-        let _ = TrackPopupMenu(
-            menu,
-            TPM_LEFTALIGN | TPM_RIGHTBUTTON,
-            point.x,
-            point.y,
-            0,
-            hwnd,
-            None,
-        );
-        let _ = DestroyMenu(menu);
+    if unsafe { GetCursorPos(&mut point) }.is_err() {
+        return;
+    }
+    let bounds = CardBounds {
+        left: point.x,
+        top: point.y,
+        right: point.x.saturating_add(CARD_WIDTH),
+        bottom: point.y.saturating_add(CARD_HEIGHT),
+    };
+    if paint_tray_stop_panel(hwnd, bounds.left, bounds.top).is_ok() {
+        arm_tray_menu(bounds);
     }
 }
 
-/// The tray Stop command. It only stops: it never approves anything.
-///
-/// A command with no physical event behind it is refused, so an injected click on the
-/// menu item cannot terminate the session on the agent's behalf.
-fn handle_tray_stop(hwnd: HWND) {
-    let floor = UI_CONTEXT.with(|slot| {
-        slot.borrow()
-            .as_ref()
-            .map(|context| context.menu_physical_floor)
-            .unwrap_or(u64::MAX)
-    });
-    if physical_event_seq() <= floor {
-        return;
-    }
-    // Terminal in this same event, before any held key is released.
-    terminate_from_local_input("tray_stop");
-    // The card is replaced by the stopped hint on the same capture-excluded window.
-    let _ = paint_status(
-        hwnd,
-        &super::display::wide(STOP_STATUS),
-        CARD_MARGIN,
-        CARD_MARGIN,
+fn paint_tray_stop_panel(
+    hwnd: HWND,
+    origin_x: i32,
+    origin_y: i32,
+) -> std::result::Result<(), String> {
+    disarm_tray_menu();
+    let mut surface = Surface::new()?;
+    surface.fill(
+        RECT {
+            left: 0,
+            top: 0,
+            right: CARD_WIDTH,
+            bottom: CARD_HEIGHT,
+        },
+        (30, 24, 20),
     );
+    surface.text(
+        &super::display::wide("STOP SESSION"),
+        RECT {
+            left: 16,
+            top: 45,
+            right: CARD_WIDTH - 16,
+            bottom: 105,
+        },
+        COLORREF(0x0080_FFFF),
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+    );
+    surface.text(
+        &super::display::wide("Physically click anywhere in this panel to terminate this session."),
+        RECT {
+            left: 24,
+            top: 115,
+            right: CARD_WIDTH - 24,
+            bottom: 190,
+        },
+        COLORREF(0x00F0_F0F0),
+        DT_CENTER | DT_VCENTER | DT_WORDBREAK,
+    );
+    surface.present(hwnd, origin_x, origin_y)
 }
 
 /// A fully initialised BITMAPINFO for the consent card.

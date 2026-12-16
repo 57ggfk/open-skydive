@@ -260,12 +260,16 @@ impl RepeatSample {
             ActionOperation::Invoke { element_ref } => Self {
                 kind: RepeatKind::Invoke,
                 position: None,
-                target: Some(element_ref.node_id.0.clone()),
+                target: Some(stable_node_id(&element_ref.node_id.0)),
             },
-            ActionOperation::SetValue { element_ref, .. } => Self {
+            ActionOperation::SetValue { element_ref, value } => Self {
                 kind: RepeatKind::SetValue,
                 position: None,
-                target: Some(element_ref.node_id.0.clone()),
+                target: Some(format!(
+                    "{}:{}",
+                    stable_node_id(&element_ref.node_id.0),
+                    digest(value.as_bytes())
+                )),
             },
             ActionOperation::Type { text } => Self {
                 kind: RepeatKind::Type,
@@ -444,6 +448,13 @@ impl Default for RepeatGuard {
     }
 }
 
+fn stable_node_id(node_id: &str) -> String {
+    // UIA node IDs are formatted as "{snapshot_epoch}:{ordinal}". The epoch
+    // invalidates a reference for execution but must not reset repeat detection.
+    node_id
+        .split_once(':')
+        .map_or_else(|| node_id.to_owned(), |(_, ordinal)| ordinal.to_owned())
+}
 fn digest(bytes: &[u8]) -> String {
     const CHARS: &[u8] = b"0123456789abcdef";
     let hash = Sha256::digest(bytes);
@@ -684,6 +695,51 @@ mod tests {
         assert!(guard.record(sample.clone(), 1).is_ok());
         assert!(guard.record(sample.clone(), 2).is_ok());
         assert!(guard.record(sample, 3).is_err());
+    }
+
+    #[test]
+    fn semantic_repeats_survive_snapshot_epoch_renumbering() {
+        let mut guard = guard_at_floor();
+        let first = RepeatSample::from_operation(&ActionOperation::Invoke {
+            element_ref: ElementRef {
+                snapshot_epoch: 10,
+                node_id: OpaqueToken("10:7".into()),
+                taken_at_mono_ms: 100,
+            },
+        });
+        let second = RepeatSample::from_operation(&ActionOperation::Invoke {
+            element_ref: ElementRef {
+                snapshot_epoch: 11,
+                node_id: OpaqueToken("11:7".into()),
+                taken_at_mono_ms: 200,
+            },
+        });
+        assert!(guard.record(first.clone(), 1_000).is_ok());
+        assert!(guard.record(second, 1_010).is_ok());
+        assert!(
+            guard.record(first, 1_020).is_err(),
+            "epoch-renumbered references to the same indexed control must share the streak"
+        );
+    }
+
+    #[test]
+    fn setting_a_different_value_starts_a_new_repeat_streak() {
+        let mut guard = guard_at_floor();
+        let target = element("1:4");
+        let one = RepeatSample::from_operation(&ActionOperation::SetValue {
+            element_ref: target.clone(),
+            value: "one".into(),
+        });
+        let two = RepeatSample::from_operation(&ActionOperation::SetValue {
+            element_ref: target,
+            value: "two".into(),
+        });
+        assert!(guard.record(one.clone(), 1_000).is_ok());
+        assert!(guard.record(two, 1_010).is_ok());
+        assert!(
+            guard.record(one, 1_020).is_ok(),
+            "different values on one control must not merge"
+        );
     }
 
     #[test]

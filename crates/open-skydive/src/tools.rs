@@ -141,7 +141,7 @@ pub fn all() -> Vec<ToolDef> {
             "- Target is absent or lacks invoke -> inspect a11y_snapshot or screen_grab.",
             "Typically local and sub-second.",
             "No frame leaves the machine; small structured result.",
-            "E_NOT_AUTHORIZED, E_INVALID_REQUEST, E_PLATFORM_UNSUPPORTED, E_TAKEN_OVER, E_DRY_RUN, E_CONFIRM_REQUIRED, E_CONFIRM_DENIED, E_ELEMENT_STALE, E_ELEVATED_TARGET, E_REPEAT_BLOCKED, E_INJECT_FAILED, E_BUDGET_EXCEEDED, E_TIMEOUT, E_INTERNAL.",
+            "E_NOT_AUTHORIZED, E_INVALID_REQUEST, E_PLATFORM_UNSUPPORTED, E_TAKEN_OVER, E_DRY_RUN, E_CONFIRM_REQUIRED, E_CONFIRM_DENIED, E_ELEMENT_STALE, E_ELEVATED_TARGET, E_PATH_UNAVAILABLE, E_TARGET_NOT_FOUND, E_REPEAT_BLOCKED, E_INJECT_FAILED, E_BUDGET_EXCEEDED, E_TIMEOUT, E_INTERNAL.",
             "Unknown semantics are R2 and require local human confirmation.",
             "A current elementRef and an explicitly authorized drive session.",
             object(
@@ -156,7 +156,7 @@ pub fn all() -> Vec<ToolDef> {
             "- Control is not in the accessibility tree -> use screen_click then screen_type.",
             "Typically local and sub-second.",
             "Text is not recorded in audit; semantic output only.",
-            "E_NOT_AUTHORIZED, E_INVALID_REQUEST, E_PLATFORM_UNSUPPORTED, E_TAKEN_OVER, E_DRY_RUN, E_CONFIRM_REQUIRED, E_CONFIRM_DENIED, E_ELEMENT_STALE, E_ELEVATED_TARGET, E_SENSITIVE_TARGET, E_REPEAT_BLOCKED, E_INJECT_FAILED, E_BUDGET_EXCEEDED, E_TIMEOUT, E_INTERNAL.",
+            "E_NOT_AUTHORIZED, E_INVALID_REQUEST, E_PLATFORM_UNSUPPORTED, E_TAKEN_OVER, E_DRY_RUN, E_CONFIRM_REQUIRED, E_CONFIRM_DENIED, E_ELEMENT_STALE, E_ELEVATED_TARGET, E_SENSITIVE_TARGET, E_PATH_UNAVAILABLE, E_TARGET_NOT_FOUND, E_REPEAT_BLOCKED, E_INJECT_FAILED, E_BUDGET_EXCEEDED, E_TIMEOUT, E_INTERNAL.",
             "Never returns or logs the entered value.",
             "Current elementRef and explicit drive authorization.",
             object(
@@ -217,7 +217,7 @@ pub fn all() -> Vec<ToolDef> {
             "Drive remains disabled until a local physical approval.",
             "None.",
             object(
-                json!({"intent":{"type":"string","description":"Optional local task purpose."},"enableDrive":{"type":"boolean","default":false,"description":"If true, show a local overlay and enable driving only after a physical human approval."},"repeatThreshold":{"type":"integer","minimum":0,"maximum":32,"default":5,"description":"Optional repeat-action threshold. Values below 3 are clamped to 3; values above 32 are rejected. This cannot disable repeat blocking."},"repeatWindowMs":{"type":"integer","minimum":0,"maximum":60000,"default":10000,"description":"Optional repeat-action time window in milliseconds. Values below 1000 are clamped to 1000; values above 60000 are rejected."}}),
+                json!({"intent":{"type":"string","description":"Optional local task purpose."},"enableDrive":{"type":"boolean","default":false,"description":"If true, show a local overlay and enable driving only after a physical human approval."},"repeatThreshold":{"type":"integer","minimum":3,"maximum":32,"default":5,"description":"Optional repeat-action threshold. Values below 3 are clamped to 3; values above 32 are rejected. This cannot disable repeat blocking."},"repeatWindowMs":{"type":"integer","minimum":1000,"maximum":60000,"default":10000,"description":"Optional repeat-action time window in milliseconds. Values below 1000 are clamped to 1000; values above 60000 are rejected."}}),
                 &[],
             ),
         ),

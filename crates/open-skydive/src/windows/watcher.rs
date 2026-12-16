@@ -56,8 +56,19 @@ static HUMAN_PENDING: AtomicBool = AtomicBool::new(false);
 static INJECTED_PENDING: AtomicBool = AtomicBool::new(false);
 /// Set by the injector while a key is held, so a hook can release it synchronously.
 static HELD_ACTIVE: AtomicBool = AtomicBool::new(false);
-/// Counts physical (non-injected) events, so a local control can refuse a forged click.
-static PHYSICAL_EVENT_SEQ: AtomicU64 = AtomicU64::new(0);
+/// Rectangle of the self-drawn local Stop panel, armed by the overlay when the tray
+/// icon is clicked. Only a physical press *and* release inside it terminates the
+/// session, and only while it has not expired.
+static TRAY_PANEL_LEFT: AtomicI32 = AtomicI32::new(0);
+static TRAY_PANEL_TOP: AtomicI32 = AtomicI32::new(0);
+static TRAY_PANEL_RIGHT: AtomicI32 = AtomicI32::new(0);
+static TRAY_PANEL_BOTTOM: AtomicI32 = AtomicI32::new(0);
+/// Monotonic deadline of the armed panel; 0 means "no panel armed".
+static TRAY_PANEL_DEADLINE_MS: AtomicU64 = AtomicU64::new(0);
+/// Whether a physical press already landed inside the armed panel.
+static TRAY_PANEL_PRESS: AtomicBool = AtomicBool::new(false);
+/// How long an armed panel stays valid. A stale panel never stops.
+const TRAY_PANEL_TTL_MS: u64 = 30_000;
 
 /// Consent arming state. Written only by the adapter on the owner thread; read by the
 /// mouse hook. `ARMED_GEN` is 0 when no card is live.
@@ -71,6 +82,10 @@ static ARMED_DEADLINE_MS: AtomicU64 = AtomicU64::new(0);
 static PRESS_GEN: AtomicU64 = AtomicU64::new(0);
 static PRESS_ZONE: AtomicU32 = AtomicU32::new(0);
 static RELEASE_GEN: AtomicU64 = AtomicU64::new(0);
+/// Gate epoch observed by the hook at the instant the physical Approve release
+/// landed. Approval is refused if the epoch moved since, so a human pause that
+/// arrives after the click is never overwritten by the approval.
+static APPROVE_EPOCH: AtomicU64 = AtomicU64::new(u64::MAX);
 static CANCEL_GEN: AtomicU64 = AtomicU64::new(0);
 /// Physical Escape progress. A key-up must separate two presses, so autorepeat never
 /// looks like a second press.
@@ -81,6 +96,7 @@ static LAST_ESCAPE_DOWN_MS: AtomicU64 = AtomicU64::new(0);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ConsentSignal {
     generation: u64,
+    epoch: u64,
 }
 
 impl ConsentSignal {
@@ -89,11 +105,19 @@ impl ConsentSignal {
         self.generation
     }
 
+    /// The gate epoch the hook saw when the physical release landed.
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
     /// Test-only constructor. It exists so the receipt test can prove that a receipt
     /// is built from a watcher signal and from nothing else; no runtime path calls it.
     #[cfg(test)]
     pub(crate) fn from_generation_for_test(generation: u64) -> Self {
-        Self { generation }
+        Self {
+            generation,
+            epoch: 0,
+        }
     }
 }
 
@@ -552,7 +576,10 @@ impl InputWatcher {
         if super::mono_ms() > ARMED_DEADLINE_MS.load(Ordering::SeqCst) {
             return None;
         }
-        Some(ConsentSignal { generation })
+        Some(ConsentSignal {
+            generation,
+            epoch: APPROVE_EPOCH.load(Ordering::SeqCst),
+        })
     }
 
     /// Mark that the injector is holding a key, so a hook can release it.
@@ -609,12 +636,65 @@ impl GlobalInputWatcher for InputWatcher {
     }
 }
 
-/// How many physical (non-injected) events the hooks have seen.
-///
-/// A local control such as the tray menu uses this to refuse a click that no human
-/// hardware produced.
-pub(crate) fn physical_event_seq() -> u64 {
-    PHYSICAL_EVENT_SEQ.load(Ordering::SeqCst)
+/// Arm the self-drawn tray Stop panel. Only a complete physical gesture inside its
+/// visible rectangle can terminate the session; injected events and stale panels fail closed.
+pub(crate) fn arm_tray_menu(bounds: CardBounds) {
+    TRAY_PANEL_LEFT.store(bounds.left, Ordering::SeqCst);
+    TRAY_PANEL_TOP.store(bounds.top, Ordering::SeqCst);
+    TRAY_PANEL_RIGHT.store(bounds.right, Ordering::SeqCst);
+    TRAY_PANEL_BOTTOM.store(bounds.bottom, Ordering::SeqCst);
+    TRAY_PANEL_PRESS.store(false, Ordering::SeqCst);
+    TRAY_PANEL_DEADLINE_MS.store(
+        super::mono_ms().saturating_add(TRAY_PANEL_TTL_MS),
+        Ordering::SeqCst,
+    );
+}
+
+/// Disarm the panel and revoke a partial gesture.
+pub(crate) fn disarm_tray_menu() {
+    TRAY_PANEL_DEADLINE_MS.store(0, Ordering::SeqCst);
+    TRAY_PANEL_PRESS.store(false, Ordering::SeqCst);
+}
+
+/// Pure local gesture transition shared by the low-level hook and unit tests.
+fn observe_tray_panel_gesture(
+    pressed: &mut bool,
+    injected: bool,
+    is_press: bool,
+    is_release: bool,
+    inside: bool,
+    active: bool,
+) -> bool {
+    if injected || !active {
+        *pressed = false;
+        return false;
+    }
+    if is_press {
+        *pressed = inside;
+        return false;
+    }
+    if is_release {
+        let stop = *pressed && inside;
+        *pressed = false;
+        return stop;
+    }
+    false
+}
+
+/// Observe tray panel input on the hook thread. Returns the terminal reason only
+/// after a physical press and release both land inside the live panel rectangle.
+fn observe_tray_menu(injected: bool, is_press: bool, is_release: bool, x: i32, y: i32) -> bool {
+    let deadline = TRAY_PANEL_DEADLINE_MS.load(Ordering::SeqCst);
+    let active = deadline != 0 && super::mono_ms() <= deadline;
+    let inside = x >= TRAY_PANEL_LEFT.load(Ordering::SeqCst)
+        && x < TRAY_PANEL_RIGHT.load(Ordering::SeqCst)
+        && y >= TRAY_PANEL_TOP.load(Ordering::SeqCst)
+        && y < TRAY_PANEL_BOTTOM.load(Ordering::SeqCst);
+    let mut pressed = TRAY_PANEL_PRESS.load(Ordering::SeqCst);
+    let stop =
+        observe_tray_panel_gesture(&mut pressed, injected, is_press, is_release, inside, active);
+    TRAY_PANEL_PRESS.store(pressed, Ordering::SeqCst);
+    stop
 }
 
 /// Terminate a specific gate. Kept separate so the effect is testable without hooks.
@@ -630,16 +710,6 @@ pub(crate) fn terminate_gate(reason: &str) {
     }
     // SAFETY: the slot is a leaked Box<Gate> that is never freed.
     terminate_with(unsafe { &*slot }, reason);
-}
-
-/// Shared local-control entry point for the hooks and the overlay window procedure.
-///
-/// The gate is made terminal *before* any held key is released, so nothing can still
-/// be injected while the release is being written. Callers run this inside the event
-/// that caused it: no IPC, no MCP tool and no queue is involved.
-pub(crate) fn terminate_from_local_input(reason: &str) {
-    terminate_gate(reason);
-    super::inject::release_held_from_hook();
 }
 
 fn load_arming() -> Arming {
@@ -733,7 +803,6 @@ fn handle(injected: bool, event: GestureEvent, terminal: Option<&'static str>) {
     }
 
     HUMAN_PENDING.store(true, Ordering::SeqCst);
-    PHYSICAL_EVENT_SEQ.fetch_add(1, Ordering::SeqCst);
 
     for step in plan(injected, terminal, outcome) {
         match step {
@@ -754,7 +823,18 @@ fn handle(injected: bool, event: GestureEvent, terminal: Option<&'static str>) {
     }
 
     match outcome {
-        GestureOutcome::Approve(generation) => RELEASE_GEN.store(generation, Ordering::SeqCst),
+        GestureOutcome::Approve(generation) => {
+            // Record the epoch the hook sees *after* this gesture paused the gate.
+            let slot = GATE_SLOT.load(Ordering::Acquire);
+            let epoch = if slot.is_null() {
+                0
+            } else {
+                // SAFETY: the slot is a leaked Box<Gate> that is never freed.
+                unsafe { (*slot).epoch() }
+            };
+            APPROVE_EPOCH.store(epoch, Ordering::SeqCst);
+            RELEASE_GEN.store(generation, Ordering::SeqCst);
+        }
         GestureOutcome::Cancel(generation) => CANCEL_GEN.store(generation, Ordering::SeqCst),
         _ => {}
     }
@@ -782,7 +862,14 @@ unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) 
             // Any other button is not a consent gesture and revokes a half-finished one.
             _ => GestureEvent::Other,
         };
-        handle(injected, event, None);
+        let stop = observe_tray_menu(
+            injected,
+            wparam.0 as u32 == WM_LBUTTONDOWN_MSG,
+            wparam.0 as u32 == WM_LBUTTONUP_MSG,
+            info.pt.x,
+            info.pt.y,
+        );
+        handle(injected, event, stop.then_some("tray_stop"));
     }
     // SAFETY: chaining to the next hook in the chain.
     unsafe { CallNextHookEx(HHOOK::default(), code, wparam, lparam) }
@@ -1130,6 +1217,63 @@ mod tests {
                 "an unarmed card must never produce a decision, got {outcome:?}"
             );
         }
+    }
+
+    #[test]
+    fn tray_stop_requires_physical_press_and_release_inside_live_panel() {
+        let mut pressed = false;
+        assert!(!observe_tray_panel_gesture(
+            &mut pressed,
+            true,
+            true,
+            false,
+            true,
+            true
+        ));
+        assert!(!pressed, "injected presses must not arm a stop gesture");
+        assert!(!observe_tray_panel_gesture(
+            &mut pressed,
+            false,
+            false,
+            true,
+            true,
+            true
+        ));
+        assert!(!observe_tray_panel_gesture(
+            &mut pressed,
+            false,
+            true,
+            false,
+            true,
+            true
+        ));
+        assert!(pressed);
+        assert!(!observe_tray_panel_gesture(
+            &mut pressed,
+            false,
+            false,
+            true,
+            false,
+            true
+        ));
+        assert!(!pressed, "release outside must revoke the gesture");
+        assert!(
+            !observe_tray_panel_gesture(&mut pressed, false, false, true, true, true),
+            "a release without a physical in-panel press must not stop"
+        );
+        assert!(!observe_tray_panel_gesture(
+            &mut pressed,
+            false,
+            true,
+            false,
+            true,
+            false
+        ));
+        assert!(
+            !observe_tray_panel_gesture(&mut pressed, false, false, true, true, false),
+            "an expired panel must not stop"
+        );
+        assert!(!pressed);
     }
 
     #[test]

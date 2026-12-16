@@ -220,10 +220,26 @@ impl Gate {
         self.pause_at(reason, now_mono_ms);
         true
     }
+    #[cfg(test)]
     pub(crate) fn approve_drive_from_overlay(
         &self,
         origin: InputOrigin,
         approved: bool,
+    ) -> Result<()> {
+        self.approve_drive_from_overlay_at(origin, approved, None)
+    }
+
+    /// Apply a physical approval, optionally bound to the epoch the hook observed
+    /// when the approval gesture landed.
+    ///
+    /// With `expected_epoch` set, any human input that arrived after the gesture
+    /// moved the epoch and the approval is refused, so an approval can never
+    /// overwrite a pause that happened in the meantime.
+    pub(crate) fn approve_drive_from_overlay_at(
+        &self,
+        origin: InputOrigin,
+        approved: bool,
+        expected_epoch: Option<u64>,
     ) -> Result<()> {
         if origin != InputOrigin::Human || !approved {
             return Err(SkydiveError::new(
@@ -232,6 +248,14 @@ impl Gate {
             ));
         }
         loop {
+            if let Some(expected) = expected_epoch
+                && self.epoch() != expected
+            {
+                return Err(SkydiveError::new(
+                    ErrorCode::ConfirmDenied,
+                    "human input arrived after the approval gesture; automation stays paused",
+                ));
+            }
             let current = self.state.control.load(Ordering::Acquire);
             if (current & 0xff) as u8 == 3 {
                 return Err(SkydiveError::new(
@@ -250,10 +274,19 @@ impl Gate {
                 )
                 .is_ok()
             {
-                self.state.epoch.fetch_add(1, Ordering::AcqRel);
+                let resulting_epoch = self.state.epoch.fetch_add(1, Ordering::AcqRel) + 1;
                 self.state
                     .stop_at_mono_ms
                     .store(u64::MAX, Ordering::Release);
+                if expected_epoch
+                    .is_some_and(|expected| resulting_epoch != expected.saturating_add(1))
+                {
+                    self.pause_at("human_input", 0);
+                    return Err(SkydiveError::new(
+                        ErrorCode::ConfirmDenied,
+                        "human input raced with approval; automation stays paused",
+                    ));
+                }
                 return Ok(());
             }
         }
@@ -282,6 +315,19 @@ pub fn action_fingerprint(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn approval_from_old_epoch_cannot_overwrite_a_new_human_pause() {
+        let gate = Gate::new();
+        let approval_epoch = gate.epoch();
+        gate.on_input_at(InputOrigin::Human, "human_input", 10);
+        let error = gate
+            .approve_drive_from_overlay_at(InputOrigin::Human, true, Some(approval_epoch))
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::ConfirmDenied);
+        assert_eq!(gate.status().state, "PAUSED");
+        assert!(!gate.drive_enabled());
+    }
 
     #[test]
     fn terminal_state_cannot_be_resumed_by_any_approval_signal() {

@@ -264,11 +264,15 @@ fn session_open_exposes_bounded_repeat_configuration_only() {
         .expect("session_open exists");
     assert_eq!(
         tool.input_schema["properties"]["repeatThreshold"]["minimum"],
-        0
+        MIN_THRESHOLD
     );
     assert_eq!(
         tool.input_schema["properties"]["repeatThreshold"]["maximum"],
         MAX_THRESHOLD
+    );
+    assert_eq!(
+        tool.input_schema["properties"]["repeatWindowMs"]["minimum"],
+        open_skydive::repeat::MIN_WINDOW_MS
     );
     assert_eq!(
         tool.input_schema["properties"]["repeatWindowMs"]["maximum"],
