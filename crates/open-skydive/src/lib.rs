@@ -4,6 +4,7 @@ pub mod frame;
 pub mod ipc;
 pub mod mcp;
 pub mod platform;
+pub mod repeat;
 pub mod security;
 pub mod tools;
 pub mod types;

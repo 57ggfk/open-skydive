@@ -56,11 +56,12 @@ impl PermissionModel for WindowsPermissions {
                 ),
                 _ => (false, "unknown capability"),
             };
-            out.push(PermissionState {
-                name: name.to_string(),
+            out.push(PermissionState::checked(
+                *name,
                 granted,
-                detail: detail.to_string(),
-            });
+                detail,
+                crate::platform::capability_fix(name),
+            ));
         }
         Ok(out)
     }

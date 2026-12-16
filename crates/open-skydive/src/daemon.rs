@@ -61,6 +61,25 @@ pub fn attach_consent(result: &mut Value, evidence: Option<&Value>) {
 ///
 /// The record's own code wins, so a stale target, a takeover and an injection
 /// failure stay distinguishable. Only a record without a usable code is generic.
+/// Stable local risk reason derived from the operation shape, never from agent input.
+pub fn action_risk_reason(operation: &ActionOperation) -> &'static str {
+    match operation {
+        ActionOperation::Click { .. } => {
+            "A point click can activate, dismiss or change the visible application state."
+        }
+        ActionOperation::Type { .. } => {
+            "Text entry can change the focused field or submit its current form."
+        }
+        ActionOperation::Key { .. } => {
+            "A key press can trigger an application command or submit the focused form."
+        }
+        ActionOperation::Invoke { .. } => {
+            "Invoking a control can commit or alter application data."
+        }
+        ActionOperation::SetValue { .. } => "Changing a control value can modify application data.",
+    }
+}
+
 pub fn action_failure_code(record: &ActionRecord) -> ErrorCode {
     record
         .error_code
@@ -200,7 +219,31 @@ impl Daemon {
                 }
                 self.next_session += 1;
                 let sid = format!("session-{}", self.next_session);
-                let queue = crate::action::ActionQueue::new(gate.clone());
+                let repeat_threshold = match args.get("repeatThreshold") {
+                    None => None,
+                    Some(value) => Some(
+                        u32::try_from(value.as_u64().ok_or_else(|| {
+                            SkydiveError::new(
+                                ErrorCode::InvalidRequest,
+                                "repeatThreshold must be an unsigned integer",
+                            )
+                        })?)
+                        .unwrap_or(u32::MAX),
+                    ),
+                };
+                let repeat_window_ms = match args.get("repeatWindowMs") {
+                    None => None,
+                    Some(value) => Some(value.as_u64().ok_or_else(|| {
+                        SkydiveError::new(
+                            ErrorCode::InvalidRequest,
+                            "repeatWindowMs must be an unsigned integer",
+                        )
+                    })?),
+                };
+                let repeat_config =
+                    crate::repeat::RepeatConfig::with_window(repeat_threshold, repeat_window_ms)?;
+                let queue =
+                    crate::action::ActionQueue::with_repeat_config(gate.clone(), repeat_config);
                 let mut drive_enabled = false;
                 if args
                     .get("enableDrive")
@@ -213,6 +256,10 @@ impl Daemon {
                         let card = crate::platform::OverlayCard {
                             summary: "Authorize local computer control for this session?".into(),
                             risk: "LOCAL DRIVE AUTHORIZATION".into(),
+                            risk_reasons: vec![
+                                "Driving can change the foreground application state.".into(),
+                            ],
+                            countdown_ms: 30_000,
                             expires_at_mono_ms: now.saturating_add(30_000),
                         };
                         drive_enabled =
@@ -246,13 +293,23 @@ impl Daemon {
                         let displays = p.screen_source().displays()?;
                         let permissions = p.permission_model().check()?;
                         return Ok(
-                            json!({"platform":"windows","dpiAwareness":"PerMonitorV2","displays":displays,"permissions":permissions,"nativeInitialized":true,"driveEnabled":false,"measuredOnThisMachine":false,"paths":[{"id":"screen","available":true,"agentRequirements":{"imageInput":true}},{"id":"a11y","available":true,"agentRequirements":{"imageInput":false}}]}),
+                            json!({"platform":"windows","dpiAwareness":"PerMonitorV2","displays":displays,"permissions":permissions,"checks":permissions,"nativeInitialized":true,"driveEnabled":false,"measuredOnThisMachine":false,"paths":[{"id":"screen","available":true,"agentRequirements":{"imageInput":true}},{"id":"a11y","available":true,"agentRequirements":{"imageInput":false}}]}),
                         );
                     }
                 }
-                Ok(
-                    json!({"platform":"windows","nativeInitialized":false,"reason":self.native_error,"driveEnabled":false,"measuredOnThisMachine":false}),
-                )
+                Ok(json!({
+                    "platform": "windows",
+                    "nativeInitialized": false,
+                    "reason": self.native_error,
+                    "driveEnabled": false,
+                    "measuredOnThisMachine": false,
+                    "checks": [{
+                        "name": "native_adapter",
+                        "granted": false,
+                        "detail": "The native Windows adapter did not initialize.",
+                        "fix": crate::platform::capability_fix("native_adapter")
+                    }]
+                }))
             }
             _ => {
                 let s = self.session.as_mut().ok_or_else(|| {
@@ -277,9 +334,16 @@ impl Daemon {
                     return Ok(json!({"closed":true}));
                 }
                 if name == "session_status" {
-                    return Ok(
-                        json!({"sid":s.sid,"epoch":s.gate.epoch(),"state":if s.gate.taken_over(){"TAKEN_OVER"}else{"DRY_RUN"},"driveEnabled":s.gate.drive_enabled()}),
-                    );
+                    let status = s.gate.status();
+                    return Ok(json!({
+                        "sid": s.sid,
+                        "state": status.state,
+                        "stopReason": status.stop_reason,
+                        "stopAtMonoMs": status.stop_at_mono_ms,
+                        "epoch": status.epoch,
+                        "driveEnabled": status.drive_enabled,
+                        "resumable": status.resumable
+                    }));
                 }
                 if name == "action_status" {
                     let id = args.get("actionId").and_then(Value::as_str).unwrap_or("");
@@ -492,6 +556,8 @@ impl Daemon {
                             let confirm = crate::platform::OverlayCard {
                                 summary: format!("Approve {name}: {details}"),
                                 risk: format!("R2 — single action {fingerprint}"),
+                                risk_reasons: vec![action_risk_reason(&operation).into()],
+                                countdown_ms: 25_000,
                                 expires_at_mono_ms: crate::windows::mono_ms()
                                     .saturating_add(25_000),
                             };

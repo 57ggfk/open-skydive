@@ -246,6 +246,36 @@ fn rebound_element_must_match_role_name_and_stay_where_it_was_seen() {
     assert!(rebind_element(&unlocated, &fresh, 16.0).is_none());
 }
 
+/// Risk explanations are generated from the operation kind, not supplied by the
+/// caller, so an agent cannot replace the human-facing explanation with screen text.
+#[test]
+fn card_reasons_come_from_policy_not_caller() {
+    use open_skydive::platform::ActionOperation;
+    use open_skydive::types::{CoordSpace, FrameTarget};
+
+    let click = ActionOperation::Click {
+        target: FrameTarget {
+            space: CoordSpace::FramePx,
+            frame_id: "frame".into(),
+            base_seq: 1,
+            x: 4.0,
+            y: 9.0,
+            display_id: "display".into(),
+            dpi_scale: 1.0,
+        },
+    };
+    let reason = daemon::action_risk_reason(&click);
+    assert!(reason.contains("point click"));
+    assert!(!reason.contains("attacker supplied reason"));
+    assert_ne!(
+        reason,
+        daemon::action_risk_reason(&ActionOperation::Key {
+            keys: vec!["Enter".into()]
+        }),
+        "different action classes need their own risk explanation"
+    );
+}
+
 /// Whether the consent card was really on screen must travel with the refusal, so a
 /// caller can report what happened instead of guessing.
 #[test]

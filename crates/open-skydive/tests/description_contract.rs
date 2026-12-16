@@ -24,6 +24,7 @@ const SOURCES: &[(&str, &str)] = &[
     ("main.rs", include_str!("../src/main.rs")),
     ("mcp.rs", include_str!("../src/mcp.rs")),
     ("platform.rs", include_str!("../src/platform.rs")),
+    ("repeat.rs", include_str!("../src/repeat.rs")),
     ("security.rs", include_str!("../src/security.rs")),
     ("tools.rs", include_str!("../src/tools.rs")),
     ("transport.rs", include_str!("../src/transport.rs")),
@@ -153,6 +154,7 @@ fn reachable_codes() -> Vec<(String, &'static [&'static str])> {
         "E_CONFIRM_REQUIRED",
         "E_CONFIRM_DENIED",
         "E_BUDGET_EXCEEDED",
+        "E_REPEAT_BLOCKED",
         "E_TIMEOUT",
         "E_INTERNAL",
     ];
@@ -201,7 +203,12 @@ fn reachable_codes() -> Vec<(String, &'static [&'static str])> {
         "a11y_invoke",
         &[
             action_common,
-            &["E_ELEMENT_STALE", "E_ELEVATED_TARGET", "E_INJECT_FAILED"],
+            &[
+                "E_ELEMENT_STALE",
+                "E_ELEVATED_TARGET",
+                "E_REPEAT_BLOCKED",
+                "E_INJECT_FAILED",
+            ],
         ],
     );
     add(
@@ -212,6 +219,7 @@ fn reachable_codes() -> Vec<(String, &'static [&'static str])> {
                 "E_ELEMENT_STALE",
                 "E_ELEVATED_TARGET",
                 "E_SENSITIVE_TARGET",
+                "E_REPEAT_BLOCKED",
                 "E_INJECT_FAILED",
             ],
         ],
@@ -273,6 +281,24 @@ fn every_tool_has_seven_ordered_non_empty_sections() {
             );
         }
     }
+}
+
+/// The capability report must keep promising facts only. If someone turned the
+/// description into a recommendation, an agent could read it as "use this path".
+#[test]
+fn path_capabilities_still_declares_facts_only() {
+    let tool = open_skydive::tools::all()
+        .into_iter()
+        .find(|t| t.name == "path_capabilities")
+        .expect("path_capabilities must exist");
+    assert!(
+        tool.description.contains("Reports only detected facts"),
+        "the facts-only promise was dropped from the description"
+    );
+    assert!(
+        tool.description.contains("no recommendation is generated"),
+        "the description must say it generates no recommendation"
+    );
 }
 
 #[test]

@@ -111,6 +111,39 @@ fn gate_defaults_to_dry_run_and_human_takeover_revokes_token() {
     );
 }
 #[test]
+fn gate_state_transitions_are_monotonic_in_epoch() {
+    let gate = Gate::new();
+    let lease = gate.sign(b"click", 100_000);
+    let start = gate.epoch();
+    assert_eq!(gate.status().state, "DRY_RUN");
+
+    gate.on_input_at(InputOrigin::Human, "human_input", 123);
+    let paused = gate.status();
+    assert_eq!(paused.state, "PAUSED");
+    assert_eq!(paused.stop_reason.as_deref(), Some("human_input"));
+    assert_eq!(paused.stop_at_mono_ms, Some(123));
+    assert!(paused.resumable);
+    assert!(paused.epoch > start);
+    assert_eq!(
+        gate.validate(&lease, b"click", 124).unwrap_err().code,
+        ErrorCode::TakenOver
+    );
+
+    let before_terminate = gate.epoch();
+    gate.terminate_at("double_escape", 456);
+    let terminated = gate.status();
+    assert_eq!(terminated.state, "TERMINATED");
+    assert_eq!(terminated.stop_reason.as_deref(), Some("double_escape"));
+    assert_eq!(terminated.stop_at_mono_ms, Some(456));
+    assert!(!terminated.resumable);
+    assert!(terminated.epoch > before_terminate);
+    assert_eq!(
+        gate.validate(&lease, b"click", 457).unwrap_err().code,
+        ErrorCode::TakenOver
+    );
+}
+
+#[test]
 fn action_binding_and_expiry_are_enforced() {
     let gate = Gate::new();
     let token = gate.sign(b"click", 100);
