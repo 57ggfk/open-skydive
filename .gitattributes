@@ -1,0 +1,10 @@
+# 仓库与工作区统一 LF，消除跨平台行尾漂移
+* text=auto eol=lf
+
+# 二进制资源不做行尾转换
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.zip binary
+*.exe binary
+*.pdb binary

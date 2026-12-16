@@ -1,2 +1,30 @@
-/target/
+# Rust 构建产物（workspace 根与各 crate）
+target/
+.cargo-target/
+target-portable/
 *.pdb
+*.rs.bk
+
+# 链接工作树，不入库
+.worktrees/
+
+# 编辑器目录
+.idea/
+.vscode/
+
+# 抓屏与一次性证据：帧只驻留内存，落盘的图片一律不入库；确需入库用 git add -f
+*.png
+*.jpg
+*.jpeg
+/shots/
+/out/
+
+# 临时脚本与本机配置
+tmp_*.ps1
+tmp_*.json
+tmp_*.mjs
+*.log
+.env
+.env.*
+*.pem
+*.key
