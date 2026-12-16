@@ -8,7 +8,8 @@
 use open_skydive::action::{ActionRecord, ActionState};
 use open_skydive::daemon;
 use open_skydive::frame::{EncodeSpec, FrameService, RawFrame};
-use open_skydive::types::ErrorCode;
+use open_skydive::platform::{A11yNode, rebind_element};
+use open_skydive::types::{Coord, CoordSpace, ElementRef, ErrorCode, OpaqueToken, SkydiveError};
 use serde_json::json;
 
 fn raw(color: u8) -> RawFrame {
@@ -180,4 +181,93 @@ fn action_failure_preserves_the_specific_error_code() {
         envelope["structuredContent"]["error"]["code"],
         json!("E_INJECT_FAILED")
     );
+}
+
+fn node(epoch: u64, id: &str, role: &str, name: &str, x: f64, y: f64) -> A11yNode {
+    A11yNode {
+        element_ref: ElementRef {
+            snapshot_epoch: epoch,
+            node_id: OpaqueToken(id.to_owned()),
+            taken_at_mono_ms: 0,
+        },
+        role: Some(role.to_owned()),
+        name: Some(name.to_owned()),
+        value: None,
+        rect: Some(Coord {
+            space: CoordSpace::LogicalPt,
+            x,
+            y,
+            display_id: "primary".into(),
+            dpi_scale: 1.0,
+        }),
+        actions: vec!["invoke".into()],
+        sensitive: false,
+    }
+}
+
+/// The element observed before the consent card is gone by the time a human approves,
+/// because a new snapshot assigns new ids and the old reference expires. The rebound
+/// element must be the same control: same role, same name, still where it was seen.
+#[test]
+fn rebound_element_must_match_role_name_and_stay_where_it_was_seen() {
+    let observed = node(1, "1:4", "button", "管理", 100.0, 200.0);
+    let fresh = vec![
+        node(2, "2:0", "button", "聊天", 100.0, 200.0),
+        node(2, "2:1", "button", "管理", 101.0, 200.5),
+    ];
+    let rebound =
+        rebind_element(&observed, &fresh, 16.0).expect("the approved control is still there");
+    assert_eq!(rebound.snapshot_epoch, 2);
+    assert_eq!(rebound.node_id.0, "2:1");
+
+    // A same-named control that moved away is a different target.
+    let moved = vec![node(2, "2:0", "button", "管理", 900.0, 900.0)];
+    assert!(rebind_element(&observed, &moved, 16.0).is_none());
+
+    // A control with another role or name is never substituted.
+    let renamed = vec![node(2, "2:0", "button", "会话", 100.0, 200.0)];
+    assert!(rebind_element(&observed, &renamed, 16.0).is_none());
+    let retyped = vec![node(2, "2:0", "tab", "管理", 100.0, 200.0)];
+    assert!(rebind_element(&observed, &retyped, 16.0).is_none());
+
+    // Nothing to rebind to.
+    assert!(rebind_element(&observed, &[], 16.0).is_none());
+
+    // Two equally plausible controls are ambiguous, so the action must be refused.
+    let ambiguous = vec![
+        node(2, "2:0", "button", "管理", 100.0, 200.0),
+        node(2, "2:1", "button", "管理", 100.0, 200.0),
+    ];
+    assert!(rebind_element(&observed, &ambiguous, 16.0).is_none());
+
+    // An element without a position cannot be proven to be the same control.
+    let mut unlocated = observed.clone();
+    unlocated.rect = None;
+    assert!(rebind_element(&unlocated, &fresh, 16.0).is_none());
+}
+
+/// Whether the consent card was really on screen must travel with the refusal, so a
+/// caller can report what happened instead of guessing.
+#[test]
+fn consent_evidence_travels_with_the_tool_error() {
+    let mut result = daemon::tool_error(&SkydiveError::new(
+        ErrorCode::ConfirmRequired,
+        "no physical approval inside the card was observed",
+    ));
+    daemon::attach_consent(
+        &mut result,
+        Some(&json!({"windowVisible": true, "hitTestable": false})),
+    );
+    assert_eq!(
+        result["structuredContent"]["error"]["code"],
+        json!("E_CONFIRM_REQUIRED")
+    );
+    assert_eq!(
+        result["structuredContent"]["consent"]["windowVisible"],
+        json!(true)
+    );
+
+    let mut plain = daemon::tool_error(&SkydiveError::new(ErrorCode::DryRun, "paused"));
+    daemon::attach_consent(&mut plain, None);
+    assert!(plain["structuredContent"].get("consent").is_none());
 }

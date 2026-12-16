@@ -22,12 +22,15 @@ use ::windows::Win32::UI::Shell::{
     NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use ::windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, HMENU, LoadIconW, PostMessageW,
-    RegisterClassExW, SetWindowDisplayAffinity, ShowWindow, ULW_ALPHA, UpdateLayeredWindow,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GWL_EXSTYLE, GetClassNameW,
+    GetWindowDisplayAffinity, GetWindowLongW, GetWindowRect, GetWindowTextW, HMENU, HWND_TOPMOST,
+    IsWindowVisible, LoadIconW, PostMessageW, RegisterClassExW, SWP_NOACTIVATE, SWP_SHOWWINDOW,
+    SetWindowDisplayAffinity, SetWindowPos, ShowWindow, ULW_ALPHA, UpdateLayeredWindow,
     WDA_EXCLUDEFROMCAPTURE, WM_CLOSE, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WindowFromPoint,
 };
 use ::windows::core::PCWSTR;
+use serde_json::{Value, json};
 use std::sync::Mutex;
 use std::sync::mpsc::{self, Receiver, Sender};
 
@@ -40,6 +43,8 @@ const CARD_MARGIN: i32 = 32;
 
 /// Request sent to the UI thread.
 enum UiCommand {
+    /// Report what the desktop shows for the live card, without touching input.
+    Probe,
     Show {
         summary: Vec<u16>,
         risk: Vec<u16>,
@@ -77,6 +82,8 @@ pub struct WindowsOverlay {
     gate: Gate,
     /// Guards the UI thread handle; joined on drop.
     thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+    /// What the desktop showed for the most recent card; taken by the daemon.
+    last_evidence: Mutex<Option<Value>>,
 }
 
 impl WindowsOverlay {
@@ -118,6 +125,7 @@ impl WindowsOverlay {
             replies: Mutex::new(reply_rx),
             gate,
             thread: Mutex::new(Some(thread)),
+            last_evidence: Mutex::new(None),
         })
     }
 
@@ -146,6 +154,38 @@ impl WindowsOverlay {
         }
     }
 
+    /// Ask the UI thread what the desktop currently shows for the card window.
+    fn probe(&self) -> Result<Value> {
+        self.commands.send(UiCommand::Probe).map_err(|_| {
+            SkydiveError::new(
+                ErrorCode::Internal,
+                "overlay UI thread is no longer running",
+            )
+        })?;
+        let reply = self
+            .replies
+            .lock()
+            .expect("overlay reply mutex poisoned")
+            .recv()
+            .map_err(|_| {
+                SkydiveError::new(ErrorCode::Internal, "overlay UI thread did not reply")
+            })?;
+        if !reply.ok {
+            return Err(SkydiveError::new(ErrorCode::Internal, reply.detail));
+        }
+        serde_json::from_str(&reply.detail).map_err(|_| {
+            SkydiveError::new(ErrorCode::Internal, "consent evidence is not valid JSON")
+        })
+    }
+
+    /// Evidence for the most recent card, clearing it so it cannot be reused.
+    pub(crate) fn take_evidence(&self) -> Option<Value> {
+        self.last_evidence
+            .lock()
+            .expect("consent evidence mutex poisoned")
+            .take()
+    }
+
     /// Show a consent card and take a physical decision for exactly that card.
     ///
     /// The watcher is armed *after* the card is painted, so no earlier desktop click
@@ -170,6 +210,22 @@ impl WindowsOverlay {
             origin_x: bounds.left,
             origin_y: bounds.top,
         })?;
+
+        // The card is painted but still excluded from every capture path, so a frame can
+        // never prove it is on screen. Ask the desktop directly and keep the answer: it is
+        // the only evidence a caller gets about whether a human could actually see the card.
+        let evidence = match self.probe() {
+            Ok(evidence) => evidence,
+            Err(error) => {
+                // Never leave a card on screen that no evidence describes.
+                let _ = self.send(UiCommand::Hide);
+                return Err(error);
+            }
+        };
+        *self
+            .last_evidence
+            .lock()
+            .expect("consent evidence mutex poisoned") = Some(evidence);
 
         // Arm only now: any prior physical click is discarded by arm_consent.
         let generation = watcher.arm_consent(bounds, card.expires_at_mono_ms);
@@ -307,6 +363,12 @@ fn ui_thread(commands: Receiver<UiCommand>, replies: Sender<UiReply>, ready: Sen
                     Err(detail) => UiReply { ok: false, detail },
                 });
             }
+            Ok(UiCommand::Probe) => {
+                let _ = replies.send(UiReply {
+                    ok: true,
+                    detail: probe_window(created).to_string(),
+                });
+            }
             Ok(UiCommand::Hide) => {
                 // SAFETY: hiding the window this thread owns.
                 let _ = unsafe {
@@ -331,6 +393,54 @@ fn ui_thread(commands: Receiver<UiCommand>, replies: Sender<UiReply>, ready: Sen
     let _ = unsafe { Shell_NotifyIconW(NIM_DELETE, &data) };
     // SAFETY: destroying the window this thread owns.
     let _ = unsafe { DestroyWindow(created) };
+}
+
+/// What the desktop shows for the card window, read without any input injection.
+///
+/// `captureExcluded` must stay true: the evidence exists precisely because a captured
+/// frame can never contain the card. `hitTestable` is the observable proof that the card
+/// is the topmost window under its own centre, and `blockedBy` names whatever is on top
+/// of it when it is not.
+fn probe_window(hwnd: HWND) -> Value {
+    let visible = unsafe { IsWindowVisible(hwnd) }.as_bool();
+    let mut rect = RECT::default();
+    let have_rect = unsafe { GetWindowRect(hwnd, &mut rect) }.is_ok();
+    let center = ::windows::Win32::Foundation::POINT {
+        x: (rect.left + rect.right) / 2,
+        y: (rect.top + rect.bottom) / 2,
+    };
+    let on_monitor = have_rect && super::display::entry_at_physical(center.x, center.y).is_ok();
+    let hit = if have_rect {
+        unsafe { WindowFromPoint(center) }
+    } else {
+        HWND::default()
+    };
+    let hit_testable = have_rect && hit == hwnd;
+    let ex_style = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32;
+    let topmost = ex_style & WS_EX_TOPMOST.0 != 0;
+    // The affinity is a raw DWORD out-parameter; compare it against the exclusion constant.
+    let mut affinity: u32 = 0;
+    let capture_excluded = unsafe { GetWindowDisplayAffinity(hwnd, &mut affinity) }.is_ok()
+        && affinity == WDA_EXCLUDEFROMCAPTURE.0;
+    let mut evidence = json!({
+        "windowVisible": visible,
+        "onScreen": on_monitor,
+        "hitTestable": hit_testable,
+        "topmost": topmost,
+        "captureExcluded": capture_excluded,
+        "rect": [rect.left, rect.top, rect.right, rect.bottom],
+    });
+    if have_rect && !hit_testable && !hit.0.is_null() {
+        let mut class = [0u16; 128];
+        let mut title = [0u16; 256];
+        let class_len = unsafe { GetClassNameW(hit, &mut class) } as usize;
+        let title_len = unsafe { GetWindowTextW(hit, &mut title) } as usize;
+        evidence["blockedBy"] = json!({
+            "class": String::from_utf16_lossy(&class[..class_len.min(class.len())]),
+            "title": String::from_utf16_lossy(&title[..title_len.min(title.len())]),
+        });
+    }
+    evidence
 }
 
 fn create_window() -> std::result::Result<HWND, String> {
@@ -512,6 +622,18 @@ fn paint(
         ShowWindow(
             hwnd,
             ::windows::Win32::UI::WindowsAndMessaging::SW_SHOWNOACTIVATE,
+        )
+    };
+    // SAFETY: raising the window this thread owns into the topmost band, still without focus.
+    let _ = unsafe {
+        SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            origin_x,
+            origin_y,
+            CARD_WIDTH,
+            CARD_HEIGHT,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW,
         )
     };
     Ok(())

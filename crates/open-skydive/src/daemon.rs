@@ -3,6 +3,7 @@ use crate::{
     frame::{EncodeSpec, FrameEncoding, FrameService, RawFrame},
     mcp::{JsonRpcRequest, failure, success},
     platform::ActionOperation,
+    platform::rebind_element,
     security::Gate,
     types::{CoordSpace, ErrorCode, FrameTarget, Result, SkydiveError},
 };
@@ -40,6 +41,22 @@ pub fn tool_error(e: &SkydiveError) -> Value {
     json!({"isError":true,"content":[{"type":"text","text":format!("{}: {}",e.code,e.message)}],"structuredContent":{"error":{"code":e.code.as_str(),"message":e.message.clone(),"retryable":e.retryable}}})
 }
 
+/// Attach what was observed about the consent card to a tool result.
+///
+/// A refused action is only actionable when the caller can tell whether the card was
+/// actually on screen. The evidence travels beside the error, never inside its code, so
+/// the error contract stays exactly what the tool descriptions advertise.
+pub fn attach_consent(result: &mut Value, evidence: Option<&Value>) {
+    let (Some(structured), Some(evidence)) = (
+        result
+            .get_mut("structuredContent")
+            .and_then(Value::as_object_mut),
+        evidence,
+    ) else {
+        return;
+    };
+    structured.insert("consent".to_owned(), evidence.clone());
+}
 /// Map a non-DONE action record to the error the client sees.
 ///
 /// The record's own code wins, so a stale target, a takeover and an injection
@@ -77,6 +94,8 @@ struct Session {
     gate: Gate,
     frames: FrameService,
     snapshot_epoch: u64,
+    /// Nodes of the snapshot this session last handed out, for post-consent rebinding.
+    snapshot_nodes: Vec<crate::platform::A11yNode>,
     queue: crate::action::ActionQueue,
 }
 struct Daemon {
@@ -124,9 +143,29 @@ impl Daemon {
                     .get("arguments")
                     .cloned()
                     .unwrap_or_else(|| json!({}));
-                match self.call(name, &args) {
-                    Ok(data) => success(id, tool_result(name, data)),
-                    Err(e) => success(id, tool_error(&e)),
+                // Evidence about a consent card belongs to the call that showed it, so it is
+                // taken after dispatch: a card raised during this call explains this result,
+                // and a card from an earlier call can never explain a later failure.
+                let outcome = self.call(name, &args);
+                #[cfg(windows)]
+                let consent = self.native.as_ref().and_then(|p| p.overlay.take_evidence());
+                #[cfg(not(windows))]
+                let consent: Option<Value> = None;
+                match outcome {
+                    Ok(data) => {
+                        let mut result = tool_result(name, data);
+                        if let Some(evidence) = consent.as_ref() {
+                            attach_consent(&mut result, Some(evidence));
+                        }
+                        success(id, result)
+                    }
+                    Err(e) => {
+                        let mut result = tool_error(&e);
+                        if let Some(evidence) = consent.as_ref() {
+                            attach_consent(&mut result, Some(evidence));
+                        }
+                        success(id, result)
+                    }
                 }
             }
             _ => failure(
@@ -193,6 +232,7 @@ impl Daemon {
                     gate,
                     frames: FrameService::default(),
                     snapshot_epoch: 0,
+                    snapshot_nodes: Vec::new(),
                     queue,
                 });
                 Ok(
@@ -349,6 +389,7 @@ impl Daemon {
                                     .clamp(1, 500) as usize,
                             )?;
                             s.snapshot_epoch = snapshot.epoch;
+                            s.snapshot_nodes = snapshot.nodes.clone();
                             Ok(serde_json::to_value(snapshot).unwrap())
                         }
                         "a11y_invoke" | "a11y_set_value" | "screen_click" | "screen_type"
@@ -365,7 +406,7 @@ impl Daemon {
                                     "drive requires session_open(enableDrive=true) and local physical approval",
                                 ));
                             }
-                            let operation = match name {
+                            let mut operation = match name {
                                 "screen_click" => {
                                     let mut target: FrameTarget = serde_json::from_value(json!({"space":"frame_px","frameId":args.get("frameId"),"baseSeq":args.get("baseSeq"),"x":args.get("x"),"y":args.get("y"),"displayId":args.get("displayId"),"dpiScale":args.get("dpiScale")})).map_err(|_|SkydiveError::new(ErrorCode::InvalidRequest,"screen_click requires frameId/baseSeq/x/y/displayId/dpiScale"))?;
                                     target.space=CoordSpace::FramePx;
@@ -461,10 +502,48 @@ impl Daemon {
                             )?;
                             let current = crate::windows::mono_ms();
                             if let ActionOperation::Click { target } = &operation {
+                                // A pixel target is bound to the frame it was measured in, and that
+                                // frame is older than the consent wait. Re-sample now: an unchanged
+                                // screen refreshes the frame it is bound to, while a screen that
+                                // moved during the wait is refused so the caller must re-observe.
+                                // Coordinates are never carried onto a different frame.
                                 let fresh = p.screen_source().grab(&target.display_id)?;
                                 resample_after_consent(&mut s.frames, fresh, current)?;
                                 current_seq = s.frames.latest().map_or(current_seq, |f| f.seq);
                                 ratio = 0.0;
+                            }
+                            if let ActionOperation::Invoke { element_ref }
+                            | ActionOperation::SetValue { element_ref, .. } = &mut operation
+                            {
+                                // A human needed time to decide, so the reference captured
+                                // before the card is gone: a fresh snapshot renumbers every node
+                                // and the old reference has expired. Resolve the approved control
+                                // again and refuse the action unless exactly one control matches.
+                                let fresh = p.accessibility().snapshot(None, 500)?;
+                                let observed = s
+                                    .snapshot_nodes
+                                    .iter()
+                                    .find(|n| {
+                                        n.element_ref.snapshot_epoch == element_ref.snapshot_epoch
+                                            && n.element_ref.node_id == element_ref.node_id
+                                    })
+                                    .ok_or_else(|| {
+                                        SkydiveError::new(
+                                            ErrorCode::ElementStale,
+                                            "the approved element is not part of this session snapshot",
+                                        )
+                                    })?;
+                                let rebound = rebind_element(observed, &fresh.nodes, 16.0)
+                                    .ok_or_else(|| {
+                                        SkydiveError::new(
+                                            ErrorCode::ElementStale,
+                                            "the approved element changed or is ambiguous after consent; observe again",
+                                        )
+                                    })?;
+                                *element_ref = rebound;
+                                snapshot_epoch = Some(element_ref.snapshot_epoch);
+                                s.snapshot_epoch = fresh.epoch;
+                                s.snapshot_nodes = fresh.nodes.clone();
                             }
                             let request = crate::action::ActionRequest {
                                 id: action_id,
@@ -539,7 +618,7 @@ pub fn run() -> std::io::Result<()> {
         if tx.send((v, tx_reply)).is_err() {
             return None;
         }
-        match rx_reply.recv_timeout(Duration::from_secs(30)) {
+        match rx_reply.recv_timeout(crate::transport::DAEMON_REPLY_BUDGET) {
             Ok(response) => response,
             Err(_) => id.map(|id| {
                 serde_json::to_value(failure(

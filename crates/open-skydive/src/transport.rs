@@ -39,6 +39,14 @@ pub const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 /// Handler contract: one decoded JSON-RPC message in, at most one response out.
 pub type Handler = Arc<dyn Fn(Value) -> Option<Value> + Send + Sync>;
 
+// Shared deadlines keep the daemon and its MCP shim in one wait envelope. The daemon must
+// outlast the longest consent card, and the client must outlast the daemon so a late
+// approval can still be delivered instead of being cut off by the transport.
+#[cfg(any(windows, test))]
+pub(crate) const DAEMON_REPLY_BUDGET: std::time::Duration = std::time::Duration::from_secs(35);
+#[cfg(any(windows, test))]
+pub(crate) const RESPONSE_READ_BUDGET: std::time::Duration = std::time::Duration::from_secs(45);
+
 /// Serve the daemon pipe until an unrecoverable error occurs. Never returns Ok.
 #[cfg(windows)]
 pub fn serve(
@@ -125,6 +133,50 @@ mod framing {
         }
     }
 
+    /// Framed read loop shared by the native adapter and deterministic tests.
+    /// Only the I/O operation and the monotonic clock come from the caller.
+    pub(super) fn read_line_with(
+        reader: &mut LineReader,
+        budget: std::time::Duration,
+        per_op_ms: u32,
+        mut read_some: impl FnMut(&mut [u8], u32) -> io::Result<usize>,
+        mut now: impl FnMut() -> std::time::Instant,
+    ) -> io::Result<Option<Vec<u8>>> {
+        let deadline = now() + budget;
+        let mut chunk = vec![0u8; 8 * 1024];
+        loop {
+            let current = now();
+            if current >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "message read budget exhausted",
+                ));
+            }
+            // Round a positive sub-millisecond remainder up so a read never spins with a zero wait.
+            let remaining = (deadline - current).as_millis().clamp(1, u32::MAX as u128) as u32;
+            let read = match read_some(&mut chunk, remaining.min(per_op_ms.max(1))) {
+                Ok(read) => read,
+                // One overlapped read may expire while the handler is still working. Keep the
+                // partial line and the original overall deadline, then read again.
+                Err(error) if error.kind() == io::ErrorKind::TimedOut => continue,
+                Err(error) => return Err(error),
+            };
+            if read == 0 {
+                return if reader.buffered() == 0 {
+                    Ok(None)
+                } else {
+                    Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "connection closed mid-message",
+                    ))
+                };
+            }
+            if let Some(line) = reader.push(&chunk[..read])? {
+                return Ok(Some(line));
+            }
+        }
+    }
+
     /// Encode one message as a single newline-terminated line, refusing oversized payloads.
     pub fn encode_line(value: &serde_json::Value, max: usize) -> io::Result<Vec<u8>> {
         let mut line = serde_json::to_vec(value).map_err(|error| {
@@ -197,7 +249,7 @@ mod win {
     /// Per-operation wait for an overlapped read or write.
     const IO_TIMEOUT_MS: u32 = 5_000;
     /// Total budget for reading one message, so a slow drip cannot hold a connection open.
-    const READ_BUDGET: Duration = Duration::from_secs(30);
+    const READ_BUDGET: Duration = super::RESPONSE_READ_BUDGET;
     /// How long the server waits for the client to close after consuming a response.
     const DRAIN_BUDGET: Duration = Duration::from_secs(5);
     /// Slice used while waiting for a client to connect.
@@ -393,40 +445,20 @@ mod win {
         Ok(())
     }
 
-    /// Read one framed line. Ok(None) means the peer closed before sending anything, which is
-    /// how a notification (no response) is signalled.
+    /// Read one framed line; a clean close with no bytes signals a notification.
     fn read_line(
         pipe: HANDLE,
         reader: &mut LineReader,
         budget: Duration,
         per_op_ms: u32,
     ) -> io::Result<Option<Vec<u8>>> {
-        let deadline = Instant::now() + budget;
-        let mut chunk = vec![0u8; READ_CHUNK];
-        loop {
-            let now = Instant::now();
-            if now >= deadline {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "message read budget exhausted",
-                ));
-            }
-            let remaining = (deadline - now).as_millis().min(u32::MAX as u128) as u32;
-            let read = read_some(pipe, &mut chunk, remaining.min(per_op_ms))?;
-            if read == 0 {
-                return if reader.buffered() == 0 {
-                    Ok(None)
-                } else {
-                    Err(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        "connection closed mid-message",
-                    ))
-                };
-            }
-            if let Some(line) = reader.push(&chunk[..read])? {
-                return Ok(Some(line));
-            }
-        }
+        super::framing::read_line_with(
+            reader,
+            budget,
+            per_op_ms,
+            |buffer, timeout| read_some(pipe, buffer, timeout),
+            Instant::now,
+        )
     }
 
     /// Wait, bounded, until the peer closes after consuming the response. Disconnecting earlier
@@ -809,8 +841,9 @@ mod win {
 
 #[cfg(test)]
 mod tests {
-    use super::framing::{LineReader, encode_line};
+    use super::framing::{LineReader, encode_line, read_line_with};
     use serde_json::json;
+    use std::{io, time::Duration};
 
     #[test]
     fn line_reader_returns_complete_line_without_terminator() {
@@ -878,6 +911,151 @@ mod tests {
         let line = reader.push(&encoded).unwrap().expect("line is complete");
         let decoded: serde_json::Value = serde_json::from_slice(&line).unwrap();
         assert_eq!(decoded, request);
+    }
+
+    // Scripted reads only: no Windows API, no daemon, no real waiting, no capture or input.
+    enum ReadStep {
+        Timeout,
+        Chunk(&'static [u8]),
+        Eof,
+        Failure(io::ErrorKind),
+    }
+
+    fn scripted_read(
+        steps: Vec<ReadStep>,
+        budget_ms: u64,
+        per_op_ms: u32,
+    ) -> (io::Result<Option<Vec<u8>>>, Vec<u32>) {
+        let clock = std::cell::Cell::new(std::time::Instant::now());
+        let mut steps = steps.into_iter();
+        let mut waits = Vec::new();
+        let result = read_line_with(
+            &mut LineReader::new(64),
+            Duration::from_millis(budget_ms),
+            per_op_ms,
+            |buffer, wait| {
+                assert!(wait > 0, "never issue a zero-duration spin read");
+                waits.push(wait);
+                clock.set(clock.get() + Duration::from_millis(u64::from(wait)));
+                match steps.next().expect("no read beyond the overall deadline") {
+                    ReadStep::Timeout => {
+                        Err(io::Error::new(io::ErrorKind::TimedOut, "slice elapsed"))
+                    }
+                    ReadStep::Chunk(bytes) => {
+                        buffer[..bytes.len()].copy_from_slice(bytes);
+                        Ok(bytes.len())
+                    }
+                    ReadStep::Eof => Ok(0),
+                    ReadStep::Failure(kind) => Err(io::Error::new(kind, "read failed")),
+                }
+            },
+            || clock.get(),
+        );
+        (result, waits)
+    }
+
+    #[test]
+    fn line_reader_retries_a_per_operation_timeout_until_a_response_arrives() {
+        let (result, _) = scripted_read(
+            vec![
+                ReadStep::Timeout,
+                ReadStep::Timeout,
+                ReadStep::Chunk(b"{\"id\":1}\n"),
+            ],
+            45_000,
+            5_000,
+        );
+        assert_eq!(result.unwrap().as_deref(), Some(&b"{\"id\":1}"[..]));
+    }
+
+    #[test]
+    fn line_reader_keeps_partial_message_across_read_timeouts() {
+        let (result, _) = scripted_read(
+            vec![
+                ReadStep::Chunk(b"{\"id\":"),
+                ReadStep::Timeout,
+                ReadStep::Chunk(b"1}\n"),
+            ],
+            45_000,
+            5_000,
+        );
+        assert_eq!(result.unwrap().as_deref(), Some(&b"{\"id\":1}"[..]));
+    }
+
+    #[test]
+    fn line_reader_stops_at_total_budget_and_clamps_last_slice() {
+        let (result, waits) = scripted_read(
+            vec![ReadStep::Timeout, ReadStep::Timeout, ReadStep::Timeout],
+            12_000,
+            5_000,
+        );
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert_eq!(waits, vec![5_000, 5_000, 2_000]);
+    }
+
+    #[test]
+    fn line_reader_does_not_reset_deadline_after_partial_progress() {
+        let (result, waits) = scripted_read(
+            vec![
+                ReadStep::Chunk(b"{"),
+                ReadStep::Chunk(b"\"id\":"),
+                ReadStep::Timeout,
+            ],
+            12_000,
+            5_000,
+        );
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert_eq!(waits, vec![5_000, 5_000, 2_000]);
+    }
+
+    #[test]
+    fn line_reader_propagates_non_timeout_errors_without_retry() {
+        let (result, waits) = scripted_read(
+            vec![ReadStep::Failure(io::ErrorKind::PermissionDenied)],
+            45_000,
+            5_000,
+        );
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(waits, vec![5_000]);
+    }
+
+    #[test]
+    fn line_reader_distinguishes_clean_close_from_incomplete_response() {
+        let (clean, _) = scripted_read(vec![ReadStep::Eof], 45_000, 5_000);
+        assert_eq!(clean.unwrap(), None);
+        let (partial, _) = scripted_read(vec![ReadStep::Chunk(b"{"), ReadStep::Eof], 45_000, 5_000);
+        assert_eq!(partial.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    #[test]
+    fn response_arriving_after_thirty_seconds_still_reaches_client() {
+        let mut steps: Vec<_> = (0..6).map(|_| ReadStep::Timeout).collect();
+        steps.push(ReadStep::Chunk(b"{}\n"));
+        let (result, waits) =
+            scripted_read(steps, super::RESPONSE_READ_BUDGET.as_millis() as u64, 5_000);
+        assert_eq!(result.unwrap().as_deref(), Some(&b"{}"[..]));
+        assert_eq!(waits.len(), 7);
+    }
+
+    #[test]
+    fn exhausted_read_budget_never_starts_another_io_operation() {
+        let (result, waits) = scripted_read(Vec::new(), 0, 5_000);
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert!(waits.is_empty());
+    }
+
+    #[test]
+    fn response_read_budget_outlives_daemon_reply_budget() {
+        let daemon_wait = super::DAEMON_REPLY_BUDGET;
+        let response_wait = super::RESPONSE_READ_BUDGET;
+        assert!(
+            daemon_wait > Duration::from_secs(30),
+            "the daemon must outlast the longest consent card"
+        );
+        assert!(
+            response_wait >= daemon_wait + Duration::from_secs(5),
+            "the client needs room to receive the daemon outcome"
+        );
     }
 
     #[test]

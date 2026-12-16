@@ -105,6 +105,46 @@ pub trait PermissionModel: Send + Sync {
     fn check(&self) -> Result<Vec<PermissionState>>;
 }
 
+/// Re-resolve one previously observed control against a fresh snapshot.
+///
+/// A human needs time to decide on a consent card, so the reference captured before the
+/// card is gone by the time the approval arrives: a new snapshot renumbers every node and
+/// the old reference expires. The approved control must therefore be looked up again, and
+/// only an unambiguous match counts: same role, same name, still within `tolerance_px` of
+/// where it was observed, and exactly one such candidate. Anything else returns `None` so
+/// the caller refuses the action instead of driving a different control.
+pub fn rebind_element(
+    observed: &A11yNode,
+    fresh: &[A11yNode],
+    tolerance_px: f64,
+) -> Option<ElementRef> {
+    let seen = observed.rect.as_ref()?;
+    if !tolerance_px.is_finite() || tolerance_px < 0.0 {
+        return None;
+    }
+    let mut match_epoch: Option<ElementRef> = None;
+    for candidate in fresh {
+        if candidate.sensitive || candidate.role != observed.role || candidate.name != observed.name
+        {
+            continue;
+        }
+        let Some(rect) = candidate.rect.as_ref() else {
+            continue;
+        };
+        if rect.display_id != seen.display_id || (rect.dpi_scale - seen.dpi_scale).abs() > 0.001 {
+            continue;
+        }
+        if (rect.x - seen.x).abs() > tolerance_px || (rect.y - seen.y).abs() > tolerance_px {
+            continue;
+        }
+        if match_epoch.is_some() {
+            // Two controls fit the same description: the approved target is ambiguous.
+            return None;
+        }
+        match_epoch = Some(candidate.element_ref.clone());
+    }
+    match_epoch
+}
 pub fn fail_closed_semantic_risk(
     role: Option<&str>,
     name: Option<&str>,
