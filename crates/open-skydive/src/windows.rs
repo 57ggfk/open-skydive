@@ -203,6 +203,8 @@ mod tests {
         let card = OverlayCard {
             summary: "injected-click probe".into(),
             risk: "R2 — single action probe".into(),
+            risk_reasons: vec!["test probe only".into()],
+            countdown_ms: 3_000,
             expires_at_mono_ms: mono_ms().saturating_add(3_000),
         };
         let injector = std::thread::spawn(move || {

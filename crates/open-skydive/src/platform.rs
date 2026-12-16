@@ -70,11 +70,55 @@ pub struct PermissionState {
     pub name: String,
     pub granted: bool,
     pub detail: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fix: Option<String>,
+}
+
+/// One non-executed remediation line for a known capability check.
+/// The strings are static, endpoint-free and credential-free; no fix is automatic.
+pub fn capability_fix(name: &str) -> &'static str {
+    match name {
+        "screen.capture.wgc" => {
+            "Install Windows updates that provide Windows Graphics Capture, then restart the application."
+        }
+        "accessibility.uia" => {
+            "Use a Windows desktop session with UI Automation available; reopen the target application if its accessibility tree is unavailable."
+        }
+        "input.lowlevel_hooks" => {
+            "Close software that blocks low-level input hooks, then restart Open Skydive in the current user session."
+        }
+        "dpi.per_monitor_v2" => {
+            "Restart Open Skydive in a PerMonitorV2-aware process; DPI awareness cannot be changed after native windows are created."
+        }
+        _ => {
+            "Check the Windows capability details and restore the missing capability; this report does not change system settings."
+        }
+    }
+}
+
+impl PermissionState {
+    /// Construct a capability check. Fix text is present only on a failed check and
+    /// remains descriptive data; callers must never execute it automatically.
+    pub fn checked(
+        name: impl Into<String>,
+        granted: bool,
+        detail: impl Into<String>,
+        fix: impl Into<String>,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            granted,
+            detail: detail.into(),
+            fix: (!granted).then(|| fix.into()),
+        }
+    }
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct OverlayCard {
     pub summary: String,
     pub risk: String,
+    pub risk_reasons: Vec<String>,
+    pub countdown_ms: u64,
     pub expires_at_mono_ms: u64,
 }
 
