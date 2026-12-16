@@ -78,7 +78,6 @@ fn injected_input_is_never_classified_as_human() {
     assert_eq!(gate.epoch(), 0, "injected input must not advance the epoch");
 }
 
-
 /// The coordinate chain on a real captured frame: frame pixels must resolve to a
 /// logical point that lands back on the same display, and re-scaling by the display's
 /// own dpiScale must reproduce the physical pixel inside the monitor rectangle.
@@ -186,7 +185,6 @@ fn real_frame_coordinates_resolve_onto_the_source_display() {
         resolved.y
     );
 }
-
 
 /// A real hardware event must take control immediately and stop automation.
 ///

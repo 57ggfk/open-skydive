@@ -420,12 +420,7 @@ fn paint(
     unsafe {
         let screen = GetDC(HWND::default());
         let memory = CreateCompatibleDC(screen);
-        let mut info = BITMAPINFO::default();
-        info.bmiHeader.biWidth = CARD_WIDTH;
-        info.bmiHeader.biHeight = -CARD_HEIGHT; // top-down
-        info.bmiHeader.biPlanes = 1;
-        info.bmiHeader.biBitCount = 32;
-        info.bmiHeader.biCompression = 0;
+        let info = card_bitmap_info();
         let mut bits: *mut core::ffi::c_void = core::ptr::null_mut();
         let bitmap = CreateDIBSection(memory, &info, DIB_RGB_COLORS, &mut bits, None, 0)
             .map_err(|e| format!("overlay bitmap failed: {e}"))?;
@@ -536,4 +531,48 @@ unsafe extern "system" fn wnd_proc(
 fn _post_message_probe(hwnd: HWND) {
     // SAFETY: posting a message to a window owned by the calling thread.
     let _ = unsafe { PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0)) };
+}
+
+/// A fully initialised BITMAPINFO for the consent card.
+///
+/// `CreateDIBSection` rejects a header whose `biSize` is not
+/// `sizeof(BITMAPINFOHEADER)`, so the header is built here rather than from
+/// `Default`, which zeroes every field.
+fn card_bitmap_info() -> BITMAPINFO {
+    let mut info = BITMAPINFO::default();
+    info.bmiHeader.biSize =
+        std::mem::size_of::<::windows::Win32::Graphics::Gdi::BITMAPINFOHEADER>() as u32;
+    info.bmiHeader.biWidth = CARD_WIDTH;
+    info.bmiHeader.biHeight = -CARD_HEIGHT; // top-down
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    info.bmiHeader.biCompression = 0;
+    info
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Regression: a zeroed `BITMAPINFO` leaves `biSize` at 0, so `CreateDIBSection`
+    /// rejects the header and the consent card can never be painted. That fails
+    /// closed, but it means no human can approve either, so the whole drive path is
+    /// unreachable. The header must describe itself before any field is filled in.
+    #[test]
+    fn card_bitmap_header_declares_its_own_size() {
+        let info = card_bitmap_info();
+        assert_eq!(
+            info.bmiHeader.biSize,
+            std::mem::size_of::<::windows::Win32::Graphics::Gdi::BITMAPINFOHEADER>() as u32,
+            "biSize must equal sizeof(BITMAPINFOHEADER) or CreateDIBSection fails"
+        );
+    }
+
+    #[test]
+    fn card_bitmap_header_is_top_down_32bpp() {
+        let info = card_bitmap_info();
+        assert!(info.bmiHeader.biHeight < 0, "a negative height is top-down");
+        assert_eq!(info.bmiHeader.biPlanes, 1);
+        assert_eq!(info.bmiHeader.biBitCount, 32);
+    }
 }

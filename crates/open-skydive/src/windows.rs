@@ -173,3 +173,79 @@ pub fn run_daemon() -> io::Result<()> {
 fn _err_probe() -> SkydiveError {
     SkydiveError::new(ErrorCode::NotImplemented, "unused")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::platform::OverlayCard;
+    use crate::types::{ErrorCode, InputOrigin};
+
+    /// The agent's own injected click must never approve the local consent card.
+    ///
+    /// This drives the real overlay and the real low-level hooks: while the card is
+    /// armed, the test repeatedly injects clicks into the card rectangle through the
+    /// same `click_at` path the injector uses. A forgeable consent would approve
+    /// here; a real one must time out with the gate still closed.
+    ///
+    /// The hooks are process-global, so this runs alone:
+    ///
+    /// ```text
+    /// cargo test --lib -- --ignored --nocapture --test-threads=1 injected_click_cannot_approve_consent_card
+    /// ```
+    #[test]
+    #[ignore = "installs real hooks and a real overlay; run alone on an idle machine"]
+    fn injected_click_cannot_approve_consent_card() {
+        let gate = Gate::new();
+        let platform = WindowsPlatform::new(gate.clone()).expect("native adapter must start");
+        assert!(!gate.drive_enabled(), "a fresh gate is dry-run");
+
+        // The card is painted at (32,32) and is 420x96; aim at its centre.
+        let card = OverlayCard {
+            summary: "injected-click probe".into(),
+            risk: "R2 — single action probe".into(),
+            expires_at_mono_ms: mono_ms().saturating_add(3_000),
+        };
+        let injector = std::thread::spawn(move || {
+            let mut sent = 0usize;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(2_500);
+            while std::time::Instant::now() < deadline {
+                if inject::click_at(32 + 210, 32 + 48).is_ok() {
+                    sent += 1;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            sent
+        });
+
+        let outcome = platform
+            .overlay
+            .request_consent(&card, &platform.watcher, mono_ms());
+        let sent = injector.join().expect("injector thread must finish");
+        println!("injected clicks into the card: {sent}");
+        println!("request_consent outcome: {outcome:?}");
+        println!(
+            "gate after probe: driveEnabled={} takenOver={} epoch={}",
+            gate.drive_enabled(),
+            gate.taken_over(),
+            gate.epoch()
+        );
+
+        let err = outcome.expect_err("an injected click must not approve the card");
+        assert_eq!(err.code, ErrorCode::ConfirmRequired);
+        assert!(
+            !gate.drive_enabled(),
+            "driving must stay closed after injected clicks"
+        );
+        // Every event the hooks saw was tagged injected, so none may read as human.
+        let origin = platform
+            .input_watcher()
+            .poll()
+            .expect("the watcher answers");
+        println!("last observed origin: {origin:?}");
+        assert_ne!(
+            origin,
+            Some(InputOrigin::Human),
+            "an injected click must never be classified as human"
+        );
+    }
+}

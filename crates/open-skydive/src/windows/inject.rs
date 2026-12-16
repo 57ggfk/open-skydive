@@ -428,7 +428,7 @@ fn forget_unicode(unit: u16) {
     }
 }
 
-fn click_at(x: i32, y: i32) -> Result<()> {
+pub(crate) fn click_at(x: i32, y: i32) -> Result<()> {
     // SAFETY: reading virtual-screen metrics has no side effects.
     let (vx, vy, vw, vh) = unsafe {
         (

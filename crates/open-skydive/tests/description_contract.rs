@@ -28,13 +28,31 @@ const SOURCES: &[(&str, &str)] = &[
     ("tools.rs", include_str!("../src/tools.rs")),
     ("transport.rs", include_str!("../src/transport.rs")),
     ("windows.rs", include_str!("../src/windows.rs")),
-    ("windows/capture.rs", include_str!("../src/windows/capture.rs")),
-    ("windows/display.rs", include_str!("../src/windows/display.rs")),
-    ("windows/inject.rs", include_str!("../src/windows/inject.rs")),
-    ("windows/overlay.rs", include_str!("../src/windows/overlay.rs")),
-    ("windows/permission.rs", include_str!("../src/windows/permission.rs")),
+    (
+        "windows/capture.rs",
+        include_str!("../src/windows/capture.rs"),
+    ),
+    (
+        "windows/display.rs",
+        include_str!("../src/windows/display.rs"),
+    ),
+    (
+        "windows/inject.rs",
+        include_str!("../src/windows/inject.rs"),
+    ),
+    (
+        "windows/overlay.rs",
+        include_str!("../src/windows/overlay.rs"),
+    ),
+    (
+        "windows/permission.rs",
+        include_str!("../src/windows/permission.rs"),
+    ),
     ("windows/uia.rs", include_str!("../src/windows/uia.rs")),
-    ("windows/watcher.rs", include_str!("../src/windows/watcher.rs")),
+    (
+        "windows/watcher.rs",
+        include_str!("../src/windows/watcher.rs"),
+    ),
 ];
 
 const HEADINGS: [&str; 7] = [
@@ -172,7 +190,11 @@ fn reachable_codes() -> Vec<(String, &'static [&'static str])> {
         "a11y_snapshot",
         &[
             session_guard,
-            &["E_PLATFORM_UNSUPPORTED", "E_PATH_UNAVAILABLE", "E_TARGET_NOT_FOUND"],
+            &[
+                "E_PLATFORM_UNSUPPORTED",
+                "E_PATH_UNAVAILABLE",
+                "E_TARGET_NOT_FOUND",
+            ],
         ],
     );
     add(
@@ -203,21 +225,12 @@ fn reachable_codes() -> Vec<(String, &'static [&'static str])> {
             &["E_FRAME_EXPIRED", "E_INJECT_FAILED"],
         ],
     );
-    add(
-        "screen_type",
-        &[action_common, &["E_INJECT_FAILED"]],
-    );
+    add("screen_type", &[action_common, &["E_INJECT_FAILED"]]);
     add("screen_key", &[action_common, &["E_INJECT_FAILED"]]);
-    add(
-        "session_open",
-        &[&["E_INVALID_REQUEST"], overlay],
-    );
+    add("session_open", &[&["E_INVALID_REQUEST"], overlay]);
     add("session_status", &[session_guard]);
     add("session_close", &[session_guard]);
-    add(
-        "action_status",
-        &[session_guard, &["E_TARGET_NOT_FOUND"]],
-    );
+    add("action_status", &[session_guard, &["E_TARGET_NOT_FOUND"]]);
     add("path_capabilities", &[&["E_PATH_UNAVAILABLE"]]);
 
     out.into_iter()
