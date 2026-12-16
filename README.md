@@ -12,7 +12,7 @@ Open Skydive 是一个开源的实时电脑操作界面：让 AI agent 持续观
 
 - **仅 Windows**：第一版只支持 Windows，macOS 与 Linux 不支持。
 - **纯文字输入**：第一版只有文字，语音是后续方向。
-- **不绑定 agent**：任何 AI agent 都可以接入；仓库内提供 MCP stdio server，skill 接入方式尚未提供。
+- **不绑定 agent**：任何 AI agent 都可以接入；仓库内提供 MCP stdio server 与配套 [Open Skydive skill](skills/open-skydive/SKILL.md)。
 - **默认只读**：会话默认 dry-run；驱动本机（点击、输入）必须由真人在本地授权，真人接管键鼠后自动化立即暂停。
 
 ## 快速开始
