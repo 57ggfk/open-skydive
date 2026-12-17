@@ -1,9 +1,10 @@
 //! An injected click that never reaches the desktop must not be reported as done.
 //!
-//! `SendInput` returns the number of events it accepted, and the system accepts them
-//! even when it then drops them (for example when the foreground window belongs to a
-//! more privileged process). The injector therefore has to verify delivery itself.
+//! `SendInput` reports how many events it accepted, and the system accepts them even when
+//! it then drops them. The injector therefore verifies delivery itself, by polling the
+//! pointer until it reaches the requested point or the budget runs out.
 use open_skydive::types::ErrorCode;
+use open_skydive::windows::inject::{DeliveryOutcome, PollStep, click_delivered, wait_for_pointer};
 
 #[test]
 fn a_blocked_injection_has_its_own_error_code_and_explains_the_cause() {
@@ -31,17 +32,88 @@ fn the_blocked_message_names_the_likely_causes() {
     );
 }
 
-/// A click is only delivered when the pointer really moved to the requested point.
+/// A pointer that cannot be read is a capability problem, not a blocked injection.
 #[test]
-fn a_click_is_delivered_only_when_the_pointer_reaches_the_target() {
-    use open_skydive::windows::inject::click_delivered;
+fn an_unreadable_pointer_is_a_path_problem_not_a_blocked_injection() {
+    let error = open_skydive::windows::inject::unreadable_pointer_message();
+    assert_eq!(
+        error.code,
+        ErrorCode::PathUnavailable,
+        "an unreadable pointer must not be reported as a blocked injection"
+    );
+}
 
-    // Pointer landed exactly on the target.
-    assert!(click_delivered(0, 0, 300, 200, 300, 200));
-    // One pixel off is still the same point for a 1px target tolerance.
-    assert!(click_delivered(0, 0, 300, 200, 301, 200));
-    // The pointer never moved: the event was dropped.
-    assert!(!click_delivered(0, 0, 300, 200, 0, 0));
-    // The pointer is somewhere else entirely.
-    assert!(!click_delivered(0, 0, 300, 200, 900, 700));
+/// The tolerance must absorb the rounding of the absolute-coordinate conversion.
+///
+/// `click_at` maps a pixel to the 0..65535 absolute range with integer division, which
+/// floors and therefore loses up to one pixel per axis. The tolerance has to be strictly
+/// wider than that error, otherwise a correctly delivered move can be judged undelivered.
+#[test]
+fn the_tolerance_is_wider_than_the_coordinate_rounding_error() {
+    assert!(
+        click_delivered(0, 0, 300, 200, 301, 201),
+        "one pixel of rounding per axis must still count as delivered"
+    );
+    assert!(
+        click_delivered(0, 0, 300, 200, 302, 202),
+        "the tolerance must leave headroom beyond the rounding bound"
+    );
+    assert!(
+        !click_delivered(0, 0, 300, 200, 0, 0),
+        "a pointer that never moved is not delivered"
+    );
+    assert!(
+        !click_delivered(0, 0, 300, 200, 900, 700),
+        "a pointer somewhere else is not delivered"
+    );
+}
+
+/// The wait is a pure function over a poll source, so all three outcomes are testable
+/// without a real desktop.
+#[test]
+fn waiting_reports_delivered_never_arrived_and_timeout() {
+    // Reaches the target on the third poll.
+    let mut step = 0;
+    let delivered = wait_for_pointer(300, 200, 20, 10, || {
+        step += 1;
+        match step {
+            1 => PollStep::At(0, 0),
+            2 => PollStep::At(120, 90),
+            _ => PollStep::At(300, 200),
+        }
+    });
+    assert_eq!(delivered, DeliveryOutcome::Delivered { polls: 3 });
+
+    // Never reaches the target: every poll sees the same wrong place.
+    let never = wait_for_pointer(300, 200, 20, 10, || PollStep::At(10, 10));
+    assert_eq!(
+        never,
+        DeliveryOutcome::NeverArrived {
+            polls: 20,
+            pointer: (10, 10)
+        }
+    );
+
+    // The pointer cannot be read at all.
+    let unreadable = wait_for_pointer(300, 200, 20, 10, || PollStep::Unreadable);
+    assert_eq!(unreadable, DeliveryOutcome::Unreadable);
+}
+
+/// The budget bounds the wait: a pointer that arrives only after the deadline is not
+/// delivered, and the poll count never exceeds the budget.
+#[test]
+fn the_poll_budget_is_respected() {
+    let mut polls = 0;
+    let outcome = wait_for_pointer(300, 200, 5, 10, || {
+        polls += 1;
+        PollStep::At(0, 0)
+    });
+    assert_eq!(polls, 5, "the wait must stop at the budget");
+    assert_eq!(
+        outcome,
+        DeliveryOutcome::NeverArrived {
+            polls: 5,
+            pointer: (0, 0)
+        }
+    );
 }
