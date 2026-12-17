@@ -347,6 +347,28 @@ fn session_open_exposes_bounded_repeat_configuration_only() {
         60_000
     );
     assert!(tool.input_schema["properties"]["disableRepeatGuard"].is_null());
+    assert_eq!(
+        tool.input_schema["properties"]["pauseOnHumanInput"]["default"],
+        false
+    );
+    assert!(
+        tool.input_schema["properties"]["repeatThreshold"]["default"].is_null(),
+        "omitting the threshold leaves repeat blocking off"
+    );
+    let described = tool.description.to_ascii_lowercase();
+    assert!(
+        described.contains("no interface card"),
+        "the description must state that no card is shown"
+    );
+    assert!(
+        !described.contains("until a local physical approval")
+            && !described.contains("only after a physical"),
+        "the description must not promise a physical approval"
+    );
+    assert!(
+        !described.contains("cannot disable"),
+        "the description must not claim the guard cannot be turned off"
+    );
 }
 
 #[test]

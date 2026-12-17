@@ -241,7 +241,15 @@ fn reachable_codes() -> Vec<(String, &'static [&'static str])> {
     );
     add("screen_type", &[action_common, &["E_INJECT_FAILED"]]);
     add("screen_key", &[action_common, &["E_INJECT_FAILED"]]);
-    add("session_open", &[&["E_INVALID_REQUEST"], overlay]);
+    add(
+        "session_open",
+        &[&[
+            "E_INVALID_REQUEST",
+            "E_PLATFORM_UNSUPPORTED",
+            "E_PATH_UNAVAILABLE",
+            "E_INTERNAL",
+        ]],
+    );
     add("session_status", &[session_guard]);
     add("session_close", &[session_guard]);
     add("action_status", &[session_guard, &["E_TARGET_NOT_FOUND"]]);
