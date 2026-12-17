@@ -40,8 +40,8 @@ pub const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 pub type Handler = Arc<dyn Fn(Value) -> Option<Value> + Send + Sync>;
 
 // Shared deadlines keep the daemon and its MCP shim in one wait envelope. The daemon must
-// outlast the longest consent card, and the client must outlast the daemon so a late
-// approval can still be delivered instead of being cut off by the transport.
+// outlast the slowest local capture and injection, and the client must outlast the daemon so
+// a late reply can still be delivered instead of being cut off by the transport.
 #[cfg(any(windows, test))]
 pub(crate) const DAEMON_REPLY_BUDGET: std::time::Duration = std::time::Duration::from_secs(35);
 #[cfg(any(windows, test))]
@@ -1050,7 +1050,7 @@ mod tests {
         let response_wait = super::RESPONSE_READ_BUDGET;
         assert!(
             daemon_wait > Duration::from_secs(30),
-            "the daemon must outlast the longest consent card"
+            "the daemon must outlast the slowest local capture and injection"
         );
         assert!(
             response_wait >= daemon_wait + Duration::from_secs(5),

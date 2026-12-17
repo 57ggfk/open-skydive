@@ -14,7 +14,7 @@ Open Skydive 是一个开源的实时电脑操作界面：让 AI agent 持续观
 - **纯文字输入**：第一版只有文字，语音是后续方向。
 - **不绑定 agent**：任何 AI agent 都可以接入；仓库内提供 MCP stdio server 与配套 [Open Skydive skill](skills/open-skydive/SKILL.md)。
 - **对话即授权**：会话由 agent 打开即具备驱动能力，界面上没有授权卡或倒计时；授权在 agent 与用户的自然语言对话里完成，产品只记录会话模式与已获得的确认。真人键鼠输入默认不暂停会话（可显式开启 `pauseOnHumanInput`）。
-- **运行态可视化**：接管时显示持续动画边框、AI 指针图标与状态岛（可更新文案、带可点击的暂停/终止按钮）；抓屏默认排除自身可视化，仅在每次显式 `includeOverlay` 时包含。
+- **运行态可视化**：接管时显示持续动画边框、AI 指针图标与状态岛（可更新文案、带可点击的暂停/终止按钮）；抓屏默认排除自身可视化，仅在每次显式 `includeOverlay` 时包含。暂停后可恢复：agent 调 `session_control(action=resume)`，或由人点击状态岛上的 Resume 按钮；终止不可恢复。
 
 ## 快速开始
 

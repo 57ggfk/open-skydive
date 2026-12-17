@@ -1,4 +1,4 @@
-use open_skydive::action::{ActionContext, ActionQueue, ActionRequest, ActionState};
+use open_skydive::action::{ActionContext, ActionQueue, ActionRequest};
 use open_skydive::frame::FrameService;
 use open_skydive::platform::ActionOperation;
 use open_skydive::security::Gate;

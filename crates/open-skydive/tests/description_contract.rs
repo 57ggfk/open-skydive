@@ -167,13 +167,6 @@ fn reachable_codes() -> Vec<(String, &'static [&'static str])> {
         "E_TIMEOUT",
     ];
     let encode: &[&str] = &["E_INVALID_REQUEST", "E_INTERNAL"];
-    let overlay: &[&str] = &[
-        "E_TIMEOUT",
-        "E_INTERNAL",
-        "E_PLATFORM_UNSUPPORTED",
-        "E_CONFIRM_REQUIRED",
-        "E_CONFIRM_DENIED",
-    ];
 
     let mut out: Vec<(String, Vec<&'static str>)> = Vec::new();
     let mut add = |name: &str, parts: &[&[&'static str]]| {

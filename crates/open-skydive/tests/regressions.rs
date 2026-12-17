@@ -2,7 +2,7 @@
 //!
 //! Each test names the production change that would make it fail:
 //! - dropping `sid` from the `screen_grab` schema
-//! - dispatching a click without re-sampling the screen after the consent wait
+//! - dispatching a click without re-sampling the screen right before it
 //! - copying the encoded image into the text content as well as the image content
 //! - wrapping a failed action in one generic error code
 use open_skydive::action::{ActionRecord, ActionState};
@@ -62,8 +62,9 @@ fn screen_grab_schema_requires_sid() {
     }
 }
 
-/// Defect 2: the screen was sampled before the consent card, so a change that
-/// happened while the human was deciding was never observed.
+/// Defect 2: the screen was sampled once and the click was dispatched later, so a change
+/// that happened in between was never observed. The helper is still exercised by tests even
+/// though no agent session waits on an interface card.
 #[test]
 fn consent_wait_resamples_before_dispatch() {
     let mut frames = FrameService::default();
@@ -205,9 +206,9 @@ fn node(epoch: u64, id: &str, role: &str, name: &str, x: f64, y: f64) -> A11yNod
     }
 }
 
-/// The element observed before the consent card is gone by the time a human approves,
-/// because a new snapshot assigns new ids and the old reference expires. The rebound
-/// element must be the same control: same role, same name, still where it was seen.
+/// An element reference observed earlier is gone once a new snapshot assigns new ids, so
+/// it must be rebound before use. The rebound element must be the same control: same role,
+/// same name, still where it was seen.
 #[test]
 fn rebound_element_must_match_role_name_and_stay_where_it_was_seen() {
     let observed = node(1, "1:4", "button", "管理", 100.0, 200.0);
@@ -276,8 +277,9 @@ fn card_reasons_come_from_policy_not_caller() {
     );
 }
 
-/// Whether the consent card was really on screen must travel with the refusal, so a
-/// caller can report what happened instead of guessing.
+/// Legacy consent-card surface, kept for the deprecated path only: what the desktop
+/// showed must travel with the refusal so a caller can report what happened instead of
+/// guessing. An agent session never shows a card.
 #[test]
 fn consent_evidence_travels_with_the_tool_error() {
     let mut result = daemon::tool_error(&SkydiveError::new(
