@@ -21,6 +21,7 @@ use std::time::Instant;
 
 pub mod capture;
 pub mod display;
+pub mod hud;
 pub mod inject;
 pub mod overlay;
 pub mod permission;
@@ -52,6 +53,7 @@ pub struct WindowsPlatform {
     pub tree: UiaTree,
     pub injector: WindowsInjector,
     pub overlay: WindowsOverlay,
+    pub hud: hud::RuntimeHud,
     pub watcher: InputWatcher,
     pub permissions: WindowsPermissions,
 }
@@ -69,6 +71,7 @@ impl WindowsPlatform {
         let _ = states;
         let watcher = InputWatcher::start(gate.clone())?;
         let overlay = WindowsOverlay::create(gate.clone())?;
+        let hud = hud::RuntimeHud::create(gate.clone())?;
         Ok(Self {
             frames: FrameService::default(),
             gate: gate.clone(),
@@ -76,6 +79,7 @@ impl WindowsPlatform {
             tree: UiaTree::new(),
             injector: WindowsInjector::new(gate.clone()),
             overlay,
+            hud,
             watcher,
             permissions: WindowsPermissions::new(),
         })

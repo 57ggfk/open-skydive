@@ -29,6 +29,8 @@ const SOURCES: &[(&str, &str)] = &[
     ("tools.rs", include_str!("../src/tools.rs")),
     ("transport.rs", include_str!("../src/transport.rs")),
     ("windows.rs", include_str!("../src/windows.rs")),
+    ("visual.rs", include_str!("../src/visual.rs")),
+    ("windows/hud.rs", include_str!("../src/windows/hud.rs")),
     (
         "windows/capture.rs",
         include_str!("../src/windows/capture.rs"),
@@ -244,6 +246,21 @@ fn reachable_codes() -> Vec<(String, &'static [&'static str])> {
     add("session_close", &[session_guard]);
     add("action_status", &[session_guard, &["E_TARGET_NOT_FOUND"]]);
     add("path_capabilities", &[&["E_PATH_UNAVAILABLE"]]);
+    add(
+        "session_configure",
+        &[session_guard, &["E_INVALID_REQUEST"]],
+    );
+    add(
+        "session_control",
+        &[session_guard, &["E_INVALID_REQUEST", "E_INJECT_FAILED"]],
+    );
+    add(
+        "session_visual_update",
+        &[
+            session_guard,
+            &["E_PLATFORM_UNSUPPORTED", "E_PATH_UNAVAILABLE"],
+        ],
+    );
 
     out.into_iter()
         .map(|(name, codes)| {
@@ -256,7 +273,7 @@ fn reachable_codes() -> Vec<(String, &'static [&'static str])> {
 #[test]
 fn every_tool_has_seven_ordered_non_empty_sections() {
     let tools = open_skydive::tools::all();
-    assert_eq!(tools.len(), 13, "M0 exposes exactly thirteen tools");
+    assert_eq!(tools.len(), 16, "M0 exposes exactly sixteen tools");
     for tool in &tools {
         let mut at = 0;
         for heading in HEADINGS {
