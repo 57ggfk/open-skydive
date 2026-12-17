@@ -84,8 +84,17 @@ pub fn capability_fix(name: &str) -> &'static str {
         "accessibility.uia" => {
             "Use a Windows desktop session with UI Automation available; reopen the target application if its accessibility tree is unavailable."
         }
+        "input.sendinput" => {
+            "Use the dedicated local machine-acceptance procedure with explicit human authorization to verify input delivery; this self-check never injects input."
+        }
         "input.lowlevel_hooks" => {
-            "Close software that blocks low-level input hooks, then restart Open Skydive in the current user session."
+            "Start the local watcher through authorized native-platform startup, then query path_capabilities again; this self-check never installs hooks."
+        }
+        "overlay.layered" => {
+            "Create the local native overlay through normal application startup and verify its layered-window initialization; this self-check does not create a window."
+        }
+        "overlay.capture_exclusion" => {
+            "Create the local overlay through normal application startup and verify SetWindowDisplayAffinity succeeds; the self-check does not create or display a card."
         }
         "dpi.per_monitor_v2" => {
             "Restart Open Skydive in a PerMonitorV2-aware process; DPI awareness cannot be changed after native windows are created."

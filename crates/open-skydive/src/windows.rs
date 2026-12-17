@@ -57,8 +57,9 @@ pub struct WindowsPlatform {
 }
 
 impl WindowsPlatform {
-    /// Build the platform against an existing gate. Fails closed when a required
-    /// native capability is unavailable; it never fakes success.
+    /// Build the platform against an existing gate. Fails closed when a probed
+    /// native capability is confirmed missing, and still fails closed later when a
+    /// component that could not be probed is actually needed; it never fakes success.
     pub fn new(gate: Gate) -> Result<Self> {
         display::set_per_monitor_v2()?;
         // Capture, snapshots and injection cache thread-local state, so this platform
@@ -145,11 +146,9 @@ pub fn run_daemon() -> io::Result<()> {
     match WindowsPlatform::new(gate) {
         Ok(platform) => {
             let states = platform.permissions.check().unwrap_or_default();
-            let missing: Vec<&str> = states
-                .iter()
-                .filter(|s| !s.granted)
-                .map(|s| s.name.as_str())
-                .collect();
+            // Same gate semantics as startup: only a probed capability that is
+            // confirmed missing is a startup failure.
+            let missing = permission::startup_blocking(&states);
             if !missing.is_empty() {
                 return Err(io::Error::new(
                     io::ErrorKind::Unsupported,
