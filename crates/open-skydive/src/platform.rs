@@ -85,10 +85,10 @@ pub fn capability_fix(name: &str) -> &'static str {
             "Use a Windows desktop session with UI Automation available; reopen the target application if its accessibility tree is unavailable."
         }
         "input.sendinput" => {
-            "Use the dedicated local machine-acceptance procedure with explicit human authorization to verify input delivery; this self-check never injects input."
+            "Use the dedicated local machine-acceptance procedure to verify input delivery; this self-check never injects input."
         }
         "input.lowlevel_hooks" => {
-            "Start the local watcher through authorized native-platform startup, then query path_capabilities again; this self-check never installs hooks."
+            "Start the local watcher through normal native-platform startup, then query path_capabilities again; this self-check never installs hooks."
         }
         "overlay.layered" => {
             "Create the local native overlay through normal application startup and verify its layered-window initialization; this self-check does not create a window."
@@ -160,12 +160,14 @@ pub trait PermissionModel: Send + Sync {
 
 /// Re-resolve one previously observed control against a fresh snapshot.
 ///
-/// A human needs time to decide on a consent card, so the reference captured before the
-/// card is gone by the time the approval arrives: a new snapshot renumbers every node and
-/// the old reference expires. The approved control must therefore be looked up again, and
-/// only an unambiguous match counts: same role, same name, still within `tolerance_px` of
-/// where it was observed, and exactly one such candidate. Anything else returns `None` so
-/// the caller refuses the action instead of driving a different control.
+/// An element reference expires as soon as a new snapshot renumbers every node, so a
+/// reference captured earlier must be looked up again before it is used. Only an
+/// unambiguous match counts: same role, same name, still within `tolerance_px` of where it
+/// was observed, and exactly one such candidate. Anything else returns `None` so the
+/// caller refuses the action instead of driving a different control.
+///
+/// No interface approval is involved: authorization is agreed in the conversation between
+/// agent and user and recorded as session mode plus confirmations.
 pub fn rebind_element(
     observed: &A11yNode,
     fresh: &[A11yNode],

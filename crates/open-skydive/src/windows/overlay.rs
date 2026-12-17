@@ -425,15 +425,18 @@ impl WindowsOverlay {
 }
 
 impl OverlaySurface for WindowsOverlay {
-    /// Showing a confirmation requires a physical decision, so this fails closed
-    /// rather than returning a forgeable boolean. No card is left behind.
+    /// Legacy path, kept for the deprecated consent-card surface only.
+    ///
+    /// An agent session never calls this: it is drive-capable from `session_open`, so there
+    /// is no card to show. This still fails closed rather than returning a forgeable
+    /// boolean, and no card is left behind.
     fn show_confirmation(&self, card: &OverlayCard) -> Result<bool> {
         let bounds = card_bounds();
         let _ = self.show_card(card, bounds, super::mono_ms());
         self.send_best_effort(UiCommand::Hide);
         Err(SkydiveError::new(
             ErrorCode::ConfirmRequired,
-            "confirmation must be resolved through the physical-consent path",
+            "legacy consent-card path only: an agent session needs no interface confirmation",
         ))
     }
 
@@ -486,7 +489,7 @@ fn countdown_text(card: &OverlayCard, now_mono_ms: u64) -> String {
         .saturating_sub(now_mono_ms)
         .min(card.countdown_ms)
         .div_ceil(1_000);
-    format!("Auto-deny in {remaining}s - the timer never extends this authorization")
+    format!("Legacy consent card: auto-deny in {remaining}s - an agent session never sees this")
 }
 
 /// The UI thread owns the window for its whole life.
@@ -1183,7 +1186,11 @@ mod tests {
     fn countdown_is_rendered_on_its_own_and_names_the_remaining_time() {
         let text = countdown_text(&card(), 4_001);
         assert!(text.contains("21s"), "got {text}");
-        assert!(text.contains("never extends"), "got {text}");
+        assert!(text.contains("Legacy consent card"), "got {text}");
+        assert!(
+            text.contains("an agent session never sees this"),
+            "got {text}"
+        );
     }
 
     #[test]
