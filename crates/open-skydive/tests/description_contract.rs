@@ -158,7 +158,6 @@ fn reachable_codes() -> Vec<(String, &'static [&'static str])> {
         "E_BUDGET_EXCEEDED",
         "E_REPEAT_BLOCKED",
         "E_INJECT_FAILED",
-        "E_INJECT_BLOCKED",
         "E_TIMEOUT",
         "E_INTERNAL",
     ];
@@ -231,7 +230,7 @@ fn reachable_codes() -> Vec<(String, &'static [&'static str])> {
             action_common,
             capture,
             encode,
-            &["E_FRAME_EXPIRED", "E_INJECT_FAILED"],
+            &["E_FRAME_EXPIRED", "E_INJECT_FAILED", "E_INJECT_BLOCKED"],
         ],
     );
     add("screen_type", &[action_common, &["E_INJECT_FAILED"]]);

@@ -457,24 +457,98 @@ pub(crate) fn click_at(x: i32, y: i32) -> Result<()> {
     let last_error = unsafe { GetLastError() }.0;
 
     // SendInput reports how many events it accepted, and the system accepts them even
-    // when it then discards them (a foreground window owned by a more privileged
-    // process, for instance). An accepted event is therefore not proof of delivery, so
-    // the pointer itself is the evidence: it must be where the click was aimed.
-    let mut point = ::windows::Win32::Foundation::POINT::default();
-    let read = unsafe { GetCursorPos(&mut point) };
-    if read.is_err() || !click_delivered(vx, vy, x, y, point.x, point.y) {
-        return Err(blocked_message(accepted, last_error, point.x, point.y));
+    // when it then discards them. An accepted event is therefore not proof of delivery,
+    // so the pointer itself is the evidence. Input events are dispatched from a queue,
+    // so the pointer is polled until it arrives or the budget runs out; a single
+    // immediate read would judge a move that simply had not been dispatched yet.
+    match wait_for_pointer(x, y, DELIVERY_POLLS, DELIVERY_POLL_MS, || {
+        let mut point = ::windows::Win32::Foundation::POINT::default();
+        // SAFETY: `point` is a valid output buffer.
+        if unsafe { GetCursorPos(&mut point) }.is_err() {
+            return PollStep::Unreadable;
+        }
+        PollStep::At(point.x, point.y)
+    }) {
+        DeliveryOutcome::Delivered { .. } => Ok(()),
+        DeliveryOutcome::NeverArrived { pointer, .. } => {
+            Err(blocked_message(accepted, last_error, pointer.0, pointer.1))
+        }
+        DeliveryOutcome::Unreadable => Err(unreadable_pointer_message()),
     }
-    Ok(())
+}
+
+/// How many times the pointer is polled before a click counts as undelivered.
+pub const DELIVERY_POLLS: u32 = 20;
+/// Milliseconds between two polls: 20 polls over roughly 200 ms.
+pub const DELIVERY_POLL_MS: u64 = 10;
+/// Per-axis tolerance, in pixels, for a delivered pointer position.
+///
+/// `click_at` maps a pixel to the 0..65535 absolute range with integer division, which
+/// floors, so the position the system picks can be off by up to one pixel per axis. The
+/// tolerance must be strictly wider than that error, otherwise a correctly delivered
+/// move is judged undelivered; three pixels leaves headroom beyond the rounding bound.
+pub const DELIVERY_TOLERANCE_PX: i32 = 3;
+
+/// One observation of the pointer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PollStep {
+    At(i32, i32),
+    Unreadable,
+}
+
+/// What the wait concluded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeliveryOutcome {
+    Delivered { polls: u32 },
+    NeverArrived { polls: u32, pointer: (i32, i32) },
+    Unreadable,
 }
 
 /// Whether the pointer really ended up at the point the click was aimed at.
 ///
 /// The move event is absolute over the virtual desktop, so a delivered move leaves the
-/// pointer within one pixel of the target. A dropped move leaves it where it was.
+/// pointer within [`DELIVERY_TOLERANCE_PX`] of the target. A dropped move leaves it where
+/// it was.
 pub fn click_delivered(vx: i32, vy: i32, x: i32, y: i32, pointer_x: i32, pointer_y: i32) -> bool {
     let _ = (vx, vy);
-    (pointer_x - x).abs() <= 1 && (pointer_y - y).abs() <= 1
+    (pointer_x - x).abs() <= DELIVERY_TOLERANCE_PX && (pointer_y - y).abs() <= DELIVERY_TOLERANCE_PX
+}
+
+/// Poll the pointer until it reaches the target or the budget runs out.
+///
+/// The poll source is a parameter, so every outcome is testable without a desktop. The
+/// sleep between polls is the only thing the caller has to supply through real time.
+pub fn wait_for_pointer<F>(x: i32, y: i32, polls: u32, poll_ms: u64, mut read: F) -> DeliveryOutcome
+where
+    F: FnMut() -> PollStep,
+{
+    let mut last = (0, 0);
+    for poll in 1..=polls.max(1) {
+        match read() {
+            PollStep::Unreadable => return DeliveryOutcome::Unreadable,
+            PollStep::At(px, py) => {
+                last = (px, py);
+                if click_delivered(0, 0, x, y, px, py) {
+                    return DeliveryOutcome::Delivered { polls: poll };
+                }
+            }
+        }
+        if poll < polls {
+            std::thread::sleep(std::time::Duration::from_millis(poll_ms));
+        }
+    }
+    DeliveryOutcome::NeverArrived {
+        polls: polls.max(1),
+        pointer: last,
+    }
+}
+
+/// The pointer could not be read at all: a capability problem, not a blocked injection.
+pub fn unreadable_pointer_message() -> SkydiveError {
+    SkydiveError::new(
+        ErrorCode::PathUnavailable,
+        "the pointer position could not be read, so click delivery cannot be verified",
+    )
 }
 
 /// The refusal for a click that never reached the desktop.
