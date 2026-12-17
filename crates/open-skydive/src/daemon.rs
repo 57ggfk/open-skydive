@@ -333,8 +333,10 @@ impl Daemon {
                 }
                 if name == "session_control" {
                     match args.get("action").and_then(Value::as_str) {
-                        Some("pause") => s.gate.pause_at("agent_pause", 0),
-                        Some("terminate") => s.gate.terminate_at("agent_terminate", 0),
+                        Some("pause") => s.gate.pause_at("agent_pause", crate::windows::mono_ms()),
+                        Some("terminate") => s
+                            .gate
+                            .terminate_at("agent_terminate", crate::windows::mono_ms()),
                         _ => {
                             return Err(SkydiveError::new(
                                 ErrorCode::InvalidRequest,

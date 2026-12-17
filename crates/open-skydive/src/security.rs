@@ -123,6 +123,10 @@ impl Gate {
             4 => Some("session_close".to_owned()),
             5 => Some("physical_input".to_owned()),
             6 => Some("card_stop".to_owned()),
+            7 => Some("agent_pause".to_owned()),
+            8 => Some("agent_terminate".to_owned()),
+            9 => Some("hud_pause".to_owned()),
+            10 => Some("hud_terminate".to_owned()),
             _ => None,
         };
         let stopped_at = self.state.stop_at_mono_ms.load(Ordering::Acquire);
@@ -149,6 +153,10 @@ impl Gate {
             "session_close" => 4,
             "physical_input" => 5,
             "card_stop" => 6,
+            "agent_pause" => 7,
+            "agent_terminate" => 8,
+            "hud_pause" => 9,
+            "hud_terminate" => 10,
             _ => 1,
         }
     }
