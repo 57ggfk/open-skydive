@@ -8,6 +8,7 @@ use super::uia::UiaTree;
 use crate::platform::{ActionOperation, InjectResult, InputInjector, SignedAction};
 use crate::security::{Gate, SignedLease};
 use crate::types::{Coord, CoordSpace, ErrorCode, InputOrigin, Result, SkydiveError};
+use ::windows::Win32::Foundation::GetLastError;
 use ::windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP,
     KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
@@ -452,7 +453,48 @@ pub(crate) fn click_at(x: i32, y: i32) -> Result<()> {
         mouse_input(abs_x, abs_y, move_flags | MOUSEEVENTF_LEFTDOWN.0),
         mouse_input(abs_x, abs_y, move_flags | MOUSEEVENTF_LEFTUP.0),
     ];
-    send_all(&events)
+    let accepted = send_all(&events)?;
+    let last_error = unsafe { GetLastError() }.0;
+
+    // SendInput reports how many events it accepted, and the system accepts them even
+    // when it then discards them (a foreground window owned by a more privileged
+    // process, for instance). An accepted event is therefore not proof of delivery, so
+    // the pointer itself is the evidence: it must be where the click was aimed.
+    let mut point = ::windows::Win32::Foundation::POINT::default();
+    let read = unsafe { GetCursorPos(&mut point) };
+    if read.is_err() || !click_delivered(vx, vy, x, y, point.x, point.y) {
+        return Err(blocked_message(accepted, last_error, point.x, point.y));
+    }
+    Ok(())
+}
+
+/// Whether the pointer really ended up at the point the click was aimed at.
+///
+/// The move event is absolute over the virtual desktop, so a delivered move leaves the
+/// pointer within one pixel of the target. A dropped move leaves it where it was.
+pub fn click_delivered(vx: i32, vy: i32, x: i32, y: i32, pointer_x: i32, pointer_y: i32) -> bool {
+    let _ = (vx, vy);
+    (pointer_x - x).abs() <= 1 && (pointer_y - y).abs() <= 1
+}
+
+/// The refusal for a click that never reached the desktop.
+///
+/// It names the likely causes, because the caller cannot tell them apart from here: the
+/// target may belong to a process with a higher integrity level, the input may be blocked
+/// by the system, or the foreground window may be protected.
+pub fn blocked_message(
+    accepted: u32,
+    last_error: u32,
+    pointer_x: i32,
+    pointer_y: i32,
+) -> SkydiveError {
+    let _ = last_error;
+    SkydiveError::new(
+        ErrorCode::InjectBlocked,
+        format!(
+            "SendInput accepted {accepted} events but the pointer is at ({pointer_x}, {pointer_y}) instead of the requested point: the system dropped the input. Usual causes are a target window owned by a process with a higher integrity level (privilege), a protected foreground window, or an input policy that blocks synthetic input."
+        ),
+    )
 }
 
 fn mouse_input(x: i32, y: i32, flags: u32) -> INPUT {
@@ -495,7 +537,7 @@ fn send_key_unicode(unit: u16, up: bool) -> Result<()> {
             },
         },
     };
-    send_all(&[input])
+    send_all(&[input]).map(|_| ())
 }
 
 /// Virtual-key input: the key code travels in `wVk`, scan code is unused.
@@ -512,19 +554,23 @@ fn send_key_vk(vk: u16, flags: u32) -> Result<()> {
             },
         },
     };
-    send_all(&[input])
+    send_all(&[input]).map(|_| ())
 }
 
-fn send_all(inputs: &[INPUT]) -> Result<()> {
+fn send_all(inputs: &[INPUT]) -> Result<u32> {
     // SAFETY: the slice is a valid, correctly sized array of INPUT structures.
     let sent = unsafe { SendInput(inputs, std::mem::size_of::<INPUT>() as i32) };
     if sent as usize != inputs.len() {
+        let last_error = unsafe { GetLastError() }.0;
         return Err(SkydiveError::new(
             ErrorCode::InjectFailed,
-            format!("only {sent} of {} input events were accepted", inputs.len()),
+            format!(
+                "only {sent} of {} input events were accepted (GetLastError={last_error})",
+                inputs.len()
+            ),
         ));
     }
-    Ok(())
+    Ok(sent)
 }
 
 /// Map a key name to a virtual key code. Unknown names fail closed.

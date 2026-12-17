@@ -157,6 +157,8 @@ fn reachable_codes() -> Vec<(String, &'static [&'static str])> {
         "E_CONFIRM_DENIED",
         "E_BUDGET_EXCEEDED",
         "E_REPEAT_BLOCKED",
+        "E_INJECT_FAILED",
+        "E_INJECT_BLOCKED",
         "E_TIMEOUT",
         "E_INTERNAL",
     ];
