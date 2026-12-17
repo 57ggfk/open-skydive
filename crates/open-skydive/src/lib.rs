@@ -6,6 +6,7 @@ pub mod mcp;
 pub mod platform;
 pub mod repeat;
 pub mod security;
+pub mod session;
 pub mod tools;
 pub mod types;
 #[cfg(windows)]

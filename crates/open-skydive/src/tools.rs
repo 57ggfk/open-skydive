@@ -91,7 +91,7 @@ pub fn all() -> Vec<ToolDef> {
         json!({"sid":{"type":"string","description":"Session token."},"keys":{"type":"array","items":{"type":"string"},"description":"Normalized logical key names."},"idempotencyKey":{"type":"string","description":"Stable retry key."}}),
         &["sid", "keys", "idempotencyKey"],
     );
-    let v = vec![
+    let mut v = vec![
         def(
             "screen_grab",
             "Capture and encode one current display frame.",
@@ -273,6 +273,12 @@ pub fn all() -> Vec<ToolDef> {
             empty,
         ),
     ];
+    v.push(def("session_configure", "Declare conversation policy and record confirmations already obtained by the agent; this does not grant native drive authorization.", "- Record a natural-language agreement.", "- Do not use as a substitute for the local native authorization gate.", "Local state update.", "Metadata only; do not include credentials or input text.", "E_NOT_AUTHORIZED, E_INVALID_REQUEST.", "At most 128 bounded records per session.", "An open session.", object(json!({"sid":{"type":"string"},"sessionMode":{"type":"string","enum":["unattended","key_steps"]},"userConfirmation":{"type":"object","properties":{"scope":{"type":"string","minLength":1,"maxLength":1024},"confirmed":{"type":"boolean"}},"required":["scope","confirmed"],"additionalProperties":false}}), &["sid"])));
+    v.push(def("session_control", "Pause or irreversibly terminate the current session and revoke pending leases.", "- Stop automation from the agent side.", "- To inspect only, use session_status.", "Local state transition.", "Metadata only.", "E_NOT_AUTHORIZED, E_INVALID_REQUEST, E_INJECT_FAILED.", "Terminate cannot resume; close and open a new session. Pause requires a fresh local authorization to resume.", "An open session.", object(json!({"sid":{"type":"string"},"action":{"type":"string","enum":["pause","terminate"]}}), &["sid","action"])));
+    if let Some(open) = v.iter_mut().find(|t| t.name == "session_open") {
+        open.input_schema["properties"]["sessionMode"] = json!({"type":"string","enum":["unattended","key_steps"],"default":"unattended","description":"Conversation policy metadata; does not grant native drive permission."});
+        open.input_schema["properties"]["userConfirmation"] = json!({"type":"object","properties":{"scope":{"type":"string","maxLength":1024},"confirmed":{"type":"boolean"}},"required":["scope","confirmed"],"additionalProperties":false});
+    }
     // Ensure descriptions only advertise codes implemented by the shared enum.
     let valid: Vec<&str> = ErrorCode::ALL.iter().map(|c| c.as_str()).collect();
     for tool in &v {
