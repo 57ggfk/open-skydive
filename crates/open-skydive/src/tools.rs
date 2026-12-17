@@ -64,7 +64,7 @@ fn object(props: Value, required: &[&str]) -> Value {
     json!({"type":"object","properties":props,"required":required,"additionalProperties":false})
 }
 pub fn all() -> Vec<ToolDef> {
-    let image_req = json!({"sid":{"type":"string","description":"Open local session token."},"displayId":{"type":"string","description":"Display token from path_capabilities."},"format":{"type":"string","enum":["jpeg","png"],"description":"Encoded frame format."},"maxWidth":{"type":"integer","minimum":64,"maximum":1920,"default":1280,"description":"Maximum output width in pixels."}});
+    let image_req = json!({"sid":{"type":"string","description":"Open local session token."},"displayId":{"type":"string","description":"Display token from path_capabilities."},"format":{"type":"string","enum":["jpeg","png"],"description":"Encoded frame format."},"maxWidth":{"type":"integer","minimum":64,"maximum":1920,"default":1280,"description":"Maximum output width in pixels."},"includeOverlay":{"type":"boolean","default":false,"description":"Explicitly include the Open Skydive HUD in this capture only; resets to excluded immediately after the frame."}});
     let empty = object(json!({}), &[]);
     let session_sid = object(
         json!({"sid":{"type":"string","description":"Opaque local session token."}}),
@@ -91,7 +91,7 @@ pub fn all() -> Vec<ToolDef> {
         json!({"sid":{"type":"string","description":"Session token."},"keys":{"type":"array","items":{"type":"string"},"description":"Normalized logical key names."},"idempotencyKey":{"type":"string","description":"Stable retry key."}}),
         &["sid", "keys", "idempotencyKey"],
     );
-    let v = vec![
+    let mut v = vec![
         def(
             "screen_grab",
             "Capture and encode one current display frame.",
@@ -100,7 +100,7 @@ pub fn all() -> Vec<ToolDef> {
             "One local capture; check path_capabilities for measurement.",
             "Frame remains in local memory; image result may enter the agent context.",
             "E_NOT_AUTHORIZED, E_INVALID_REQUEST, E_PLATFORM_UNSUPPORTED, E_PATH_UNAVAILABLE, E_TARGET_NOT_FOUND, E_TIMEOUT, E_INTERNAL.",
-            "At most 1920 pixels wide; ring retains eight frames.",
+            "At most 1920 pixels wide; ring retains eight frames. includeOverlay defaults false and applies to this frame only.",
             "An open session and image-capable MCP client.",
             object(image_req, &["sid"]),
         ),
@@ -208,16 +208,16 @@ pub fn all() -> Vec<ToolDef> {
         ),
         def(
             "session_open",
-            "Open a local automation session in dry-run mode. Optional repeatThreshold and repeatWindowMs set the repeat guard; lower values are clamped to safety floors and high values are rejected. Neither parameter can disable the guard.",
+            "Open a local automation session. The agent receives the drive capability immediately; no interface card, countdown or physical approval is involved. sessionMode and userConfirmation record the conversation agreement as metadata only.",
             "- Start a session before querying or acting.",
             "- A session is already open -> use session_status.",
             "Local initialization.",
             "No screen data emitted.",
-            "E_INVALID_REQUEST, E_PLATFORM_UNSUPPORTED, E_CONFIRM_REQUIRED, E_CONFIRM_DENIED, E_TIMEOUT, E_INTERNAL.",
-            "Drive remains disabled until a local physical approval.",
+            "E_INVALID_REQUEST, E_PLATFORM_UNSUPPORTED, E_PATH_UNAVAILABLE, E_INTERNAL.",
+            "repeatThreshold is optional: omit it to leave repeat blocking off; supplying it enables the guard at that threshold. pauseOnHumanInput defaults to false, so physical input does not pause the session unless requested.",
             "None.",
             object(
-                json!({"intent":{"type":"string","description":"Optional local task purpose."},"enableDrive":{"type":"boolean","default":false,"description":"If true, show a local overlay and enable driving only after a physical human approval."},"repeatThreshold":{"type":"integer","minimum":3,"maximum":32,"default":5,"description":"Optional repeat-action threshold. Values below 3 are clamped to 3; values above 32 are rejected. This cannot disable repeat blocking."},"repeatWindowMs":{"type":"integer","minimum":1000,"maximum":60000,"default":10000,"description":"Optional repeat-action time window in milliseconds. Values below 1000 are clamped to 1000; values above 60000 are rejected."}}),
+                json!({"intent":{"type":"string","description":"Optional local task purpose."},"enableDrive":{"type":"boolean","default":true,"description":"Kept for compatibility; a session is always drive-capable."},"pauseOnHumanInput":{"type":"boolean","default":false,"description":"When true, physical mouse or keyboard input pauses the session."},"sessionMode":{"type":"string","enum":["unattended","key_steps"],"default":"unattended","description":"Conversation policy metadata."},"userConfirmation":{"type":"object","properties":{"scope":{"type":"string","minLength":1,"maxLength":1024},"confirmed":{"type":"boolean"}},"required":["scope","confirmed"],"additionalProperties":false,"description":"A confirmation the agent already obtained in conversation."},"repeatThreshold":{"type":"integer","minimum":3,"maximum":32,"description":"Optional repeat-action threshold. Omit to leave repeat blocking off; values below 3 are clamped to 3 and values above 32 are rejected."},"repeatWindowMs":{"type":"integer","minimum":1000,"maximum":60000,"default":10000,"description":"Optional repeat-action time window in milliseconds. Values below 1000 are clamped to 1000; values above 60000 are rejected."}}),
                 &[],
             ),
         ),
@@ -273,6 +273,9 @@ pub fn all() -> Vec<ToolDef> {
             empty,
         ),
     ];
+    v.push(def("session_visual_update", "Update the runtime HUD text and optional AI pointer/click marker.", "- Show a concise description of current automation work.", "- Do not put secrets or typed input in the HUD.", "Local layered-window update.", "Metadata only; this tool does not change user input.", "E_NOT_AUTHORIZED, E_INVALID_REQUEST, E_PLATFORM_UNSUPPORTED, E_PATH_UNAVAILABLE.", "Text up to 256 characters; pointerX and pointerY must be supplied together in physical screen pixels.", "An open native session.", object(json!({"sid":{"type":"string"},"text":{"type":"string","maxLength":256},"pointerX":{"type":"integer"},"pointerY":{"type":"integer"},"click":{"type":"boolean"}}), &["sid"])));
+    v.push(def("session_configure", "Declare conversation policy and record confirmations already obtained by the agent; this does not grant native drive authorization.", "- Record a natural-language agreement.", "- Do not use as a substitute for the local native authorization gate.", "Local state update.", "Metadata only; do not include credentials or input text.", "E_NOT_AUTHORIZED, E_INVALID_REQUEST.", "At most 128 bounded records per session.", "An open session.", object(json!({"sid":{"type":"string"},"sessionMode":{"type":"string","enum":["unattended","key_steps"]},"userConfirmation":{"type":"object","properties":{"scope":{"type":"string","minLength":1,"maxLength":1024},"confirmed":{"type":"boolean"}},"required":["scope","confirmed"],"additionalProperties":false}}), &["sid"])));
+    v.push(def("session_control", "Pause or irreversibly terminate the current session and revoke pending leases.", "- Stop automation from the agent side.", "- To inspect only, use session_status.", "Local state transition.", "Metadata only.", "E_NOT_AUTHORIZED, E_INVALID_REQUEST, E_INJECT_FAILED.", "Terminate cannot resume; close and open a new session. Pause requires a fresh local authorization to resume.", "An open session.", object(json!({"sid":{"type":"string"},"action":{"type":"string","enum":["pause","terminate"]}}), &["sid","action"])));
     // Ensure descriptions only advertise codes implemented by the shared enum.
     let valid: Vec<&str> = ErrorCode::ALL.iter().map(|c| c.as_str()).collect();
     for tool in &v {

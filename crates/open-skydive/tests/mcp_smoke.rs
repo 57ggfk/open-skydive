@@ -74,8 +74,8 @@ fn stdio_daemon_smoke_metadata_only() {
     println!("initialize=ok");
     let list = rpc(&mut input, &mut output, 2, "tools/list", json!({}));
     let tools = list["result"]["tools"].as_array().expect("tool list");
-    assert_eq!(tools.len(), 13);
-    println!("tools/list=13; seven-part contract covered by unit assertion");
+    assert_eq!(tools.len(), 16);
+    println!("tools/list=16; seven-part contract covered by unit assertion");
     let open = rpc(
         &mut input,
         &mut output,

@@ -28,6 +28,9 @@ fn every_tool_has_ordered_seven_sections_and_known_errors() {
         "session_close",
         "action_status",
         "path_capabilities",
+        "session_configure",
+        "session_control",
+        "session_visual_update",
     ]
     .into_iter()
     .map(str::to_owned)
@@ -153,6 +156,7 @@ fn fix_text_contains_no_endpoint_or_credential() {
 #[test]
 fn session_status_distinguishes_paused_and_terminated() {
     let gate = Gate::new();
+    gate.set_pause_on_human_input(true);
     gate.on_input_at(InputOrigin::Human, "physical_input", 77);
     let paused = serde_json::to_value(gate.status()).unwrap();
     assert_eq!(paused["state"], "PAUSED");
@@ -343,6 +347,28 @@ fn session_open_exposes_bounded_repeat_configuration_only() {
         60_000
     );
     assert!(tool.input_schema["properties"]["disableRepeatGuard"].is_null());
+    assert_eq!(
+        tool.input_schema["properties"]["pauseOnHumanInput"]["default"],
+        false
+    );
+    assert!(
+        tool.input_schema["properties"]["repeatThreshold"]["default"].is_null(),
+        "omitting the threshold leaves repeat blocking off"
+    );
+    let described = tool.description.to_ascii_lowercase();
+    assert!(
+        described.contains("no interface card"),
+        "the description must state that no card is shown"
+    );
+    assert!(
+        !described.contains("until a local physical approval")
+            && !described.contains("only after a physical"),
+        "the description must not promise a physical approval"
+    );
+    assert!(
+        !described.contains("cannot disable"),
+        "the description must not claim the guard cannot be turned off"
+    );
 }
 
 #[test]
@@ -549,6 +575,7 @@ fn blocked_repeat_is_refused_and_audited_without_injection() {
 fn stale_base_seq_is_rejected_before_executor() {
     let gate = Gate::new();
     let q = ActionQueue::new(gate.clone());
+    gate.set_pause_on_human_input(true);
     gate.on_input(InputOrigin::Human);
     let mut authorize = Gate::new();
     let _ = &mut authorize;

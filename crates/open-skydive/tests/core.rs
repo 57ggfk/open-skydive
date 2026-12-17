@@ -104,6 +104,11 @@ fn gate_defaults_to_dry_run_and_human_takeover_revokes_token() {
     assert!(gate.validate(&token, b"click", 10).is_ok());
     gate.on_input(InputOrigin::Injected);
     assert!(gate.validate(&token, b"click", 10).is_ok());
+    assert!(
+        !gate.on_input(InputOrigin::Human),
+        "physical input no longer pauses by default"
+    );
+    gate.set_pause_on_human_input(true);
     gate.on_input(InputOrigin::Human);
     assert_eq!(
         gate.validate(&token, b"click", 10).unwrap_err().code,
@@ -117,6 +122,7 @@ fn gate_state_transitions_are_monotonic_in_epoch() {
     let start = gate.epoch();
     assert_eq!(gate.status().state, "DRY_RUN");
 
+    gate.set_pause_on_human_input(true);
     gate.on_input_at(InputOrigin::Human, "human_input", 123);
     let paused = gate.status();
     assert_eq!(paused.state, "PAUSED");
@@ -155,6 +161,7 @@ fn action_binding_and_expiry_are_enforced() {
 fn unknown_input_is_fail_safe_takeover() {
     let gate = Gate::new();
     let token = gate.sign(b"click", 1000);
+    gate.set_pause_on_human_input(true);
     assert!(gate.on_input(InputOrigin::Unknown));
     assert_eq!(
         gate.validate(&token, b"click", 1).unwrap_err().code,

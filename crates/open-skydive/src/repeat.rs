@@ -68,6 +68,14 @@ impl Default for RepeatConfig {
 }
 
 impl RepeatConfig {
+    /// Explicit disabled configuration used when a session supplies no threshold.
+    pub fn disabled() -> Self {
+        Self {
+            threshold: 0,
+            window_ms: DEFAULT_WINDOW_MS,
+        }
+    }
+
     /// Build a configuration. `None` keeps the default.
     ///
     /// A value below the floor is raised to the floor; a value above the ceiling
@@ -392,6 +400,9 @@ impl RepeatGuard {
     /// advance is the same instant, so a loop that reuses one timestamp is still
     /// one streak; the window itself is always finite.
     pub fn record(&mut self, sample: RepeatSample, now_mono_ms: u64) -> Result<()> {
+        if self.config.threshold() == 0 {
+            return Ok(());
+        }
         let window = self.config.window_ms();
         let threshold = self.config.threshold();
         let is_repeat = self.streak.as_ref().is_some_and(|streak| {
