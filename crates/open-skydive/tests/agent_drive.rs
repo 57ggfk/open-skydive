@@ -51,3 +51,41 @@ fn physical_input_does_not_pause_by_default() {
     assert!(gate.on_input(InputOrigin::Human));
     assert_eq!(gate.status().state, "PAUSED");
 }
+
+#[test]
+fn a_paused_session_resumes_but_a_terminated_one_never_does() {
+    let gate = Gate::new();
+    gate.enable_agent_drive();
+    gate.pause_at("hud_pause", 10);
+    assert_eq!(gate.status().state, "PAUSED");
+    assert!(gate.status().resumable);
+    let paused_epoch = gate.epoch();
+
+    gate.resume().expect("a paused session resumes");
+    let status = gate.status();
+    assert_eq!(status.state, "ACTIVE");
+    assert!(status.drive_enabled);
+    assert!(status.stop_reason.is_none());
+    assert!(
+        status.epoch > paused_epoch,
+        "resume must invalidate old leases"
+    );
+
+    gate.terminate_at("hud_terminate", 20);
+    assert!(
+        gate.resume().is_err(),
+        "a terminated session can never resume"
+    );
+    assert_eq!(gate.status().state, "TERMINATED");
+}
+
+#[test]
+fn resuming_an_active_session_is_refused() {
+    let gate = Gate::new();
+    gate.enable_agent_drive();
+    assert!(
+        gate.resume().is_err(),
+        "only a paused session can be resumed"
+    );
+    assert_eq!(gate.status().state, "ACTIVE");
+}
