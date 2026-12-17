@@ -1,13 +1,15 @@
 # 重复点击防护：达阈值即拦截并返回明确错误码（完善计划第 3 项）
 
 > 状态：spec 草案，本轮只写文档，未改 open-skydive 代码仓库（工作树保持零改动）。
-> 安全底线（任何实现都不得削弱）：默认 dry-run；驱动只能由真人在本机物理授权；签名租约（HMAC-SHA256，绑定动作哈希 + epoch + 过期时间）；提权目标 fail-closed；密码框永不驱动；屏幕内容是不可信数据；不存在任何跳过确认的开关。
+> 授权口径（2026-12-17 用户新决定，取代旧口径）：会话由 agent 打开即具备驱动能力，界面上不再出现授权卡、倒计时或任何要求真人点击的确认环节；授权在 agent 与用户的自然语言对话里完成，由 agent 决定本次是全程无人确认还是关键步骤需人工确认，产品只记录会话模式与已获得的确认（`session_open` / `session_configure` / `session_status`）。
+> 仍然有效的约束（任何实现都不得削弱）：签名租约（HMAC-SHA256，绑定动作哈希 + epoch + 过期时间）；提权目标 fail-closed；密码框永不驱动；屏幕内容是不可信数据；真人键鼠输入默认不暂停会话（仅显式 `pauseOnHumanInput` 时暂停）。
+> 可视化要求（必须随驱动一起出现）：接管时显示持续动画的屏幕边框、指示 AI 指针位置与点击动作的自定义鼠标图标、以及可随时更新文案的灵动岛状态框；状态框上有人可点击的暂停与终止按钮，agent 也能通过工具暂停或终止；抓屏默认不包含自身可视化，仅在每次显式开启 `includeOverlay` 时包含。
 > 关联 issue：57ggfk/open-skydive（编号在本轮 issue 创建后回填）
 
 ## 1. 目标
 
 - 同一位置连续重复点击达到阈值即拦截，返回明确错误码或状态，不静默丢弃。
-- 阈值可配置，但有安全下限：配置值低于下限时按下限生效，且不提供关闭该防护的开关。
+- 阈值可配置（2026-12-17 新口径）：不传阈值时默认不拦截；传入阈值时启用，低于下限按下限生效、高于上限拒绝配置。
 
 ## 2. 背景与参考来源
 
@@ -27,8 +29,9 @@
 不做：
 
 - 不静默丢弃：被拦截必须返回错误码并写审计。
-- 不提供关闭或禁用重复防护的开关；下限不可被配置绕过。
-- 不把倒计时、Continue 或模型工具调用当驱动授权。
+- 不传阈值即不启用重复防护，这是默认行为而非隐藏开关；启用后下限不可被配置绕过。
+- 不恢复授权卡、倒计时或任何要求真人界面点击的确认环节；授权只来自 agent 与用户的对话，由产品记录。
+- 不让可视化遮挡用户正在操作的窗口：边框与 AI 指针必须点击穿透，状态框只保留暂停与终止两个可点击区域。
 - 不默认每秒上送屏幕与音频。
 - 不照搬参考项目的提示注入与敏感目标边界。
 - 不改幂等键语义（同 key 仍返回首次结果，不重复执行）。
@@ -39,12 +42,13 @@
 2. 被拦截的动作在审计流中有条目，状态与错误码可通过 `action_status` 查询。
 3. 位置不同（超出容差）或操作类型不同，计数不合并。
 4. 阈值配置低于安全下限时，实际生效值为下限；配置高于上限时拒绝配置（E_INVALID_REQUEST）。
-5. 不存在可禁用该防护的配置项、参数或环境变量。
+5. 不传 `repeatThreshold` 时连续重复动作不被拦截（默认不拦截）。
 6. 幂等键命中仍返回首次结果，不计入重复计数。
 
 ## 6. 测试要求（契约测试是硬门槛）
 
-- `tests/contracts.rs`：`repeat_clicks_are_blocked_with_explicit_code`（断言错误码字符串与注入计数）、`threshold_below_floor_is_clamped`、`no_config_disables_repeat_guard`。
+- `tests/contracts.rs`：`repeat_clicks_are_blocked_with_explicit_code`（断言错误码字符串与注入计数）、`threshold_below_floor_is_clamped`。
+- `tests/repeat_policy.rs`：`repeat_guard_is_disabled_when_no_threshold_is_requested_but_parameters_enable_it`。
 - `tests/core.rs`：`different_positions_do_not_share_counter`。
 - `tests/description_contract.rs`：描述中声明的 `E_REPEAT_BLOCKED` 必须存在于 `ErrorCode::ALL`。
 - 断言要能判别缺陷：若实现静默丢弃（返回成功或空结果），测试必须失败。
