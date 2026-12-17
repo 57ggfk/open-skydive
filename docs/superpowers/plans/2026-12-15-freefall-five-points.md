@@ -11,34 +11,35 @@
   - `cargo test --test core ring_is_bounded_and_sequence_monotonic`：12 帧后缓冲只剩 8 帧、`dropped = 4`、序号单调。
   - `cargo test --test machine_acceptance -- --ignored --nocapture` 中 `real_frame_coordinates_resolve_onto_the_source_display` 证明真机首帧仍被编码。
 
-## 2. 默认干跑，实际操作需显式授权
+## 2. 会话打开即具备驱动能力，授权在对话里完成
 
-- 落点：`crates/open-skydive/src/security.rs`（`Gate`）、`crates/open-skydive/src/daemon.rs`（`session_open`）、`crates/open-skydive/src/windows/overlay.rs`（`request_consent`）
-- 做法：`Gate` 的 `drive_enabled` 默认 `false`；`session_open` 不带 `enableDrive=true` 时会话停在 `DRY_RUN`。带 `enableDrive=true` 时弹出本地覆盖层，只有真人在这张卡片的矩形内完成一次物理按下+抬起（`arm_consent` / `take_consent`，按卡片代次判定）才会授权；超时或点在外面一律拒绝（`E_CONFIRM_REQUIRED` / `E_CONFIRM_DENIED`）。`ConsentReceipt` 没有公开构造函数，调用方无法伪造。
+- 落点：`crates/open-skydive/src/security.rs`（`Gate::enable_agent_drive`）、`crates/open-skydive/src/daemon.rs`（`session_open` / `session_configure` / `session_status`）、`crates/open-skydive/src/session.rs`（`SessionPolicy`）
+- 做法（2026-12-17 新口径）：`session_open` 直接把会话置为 `ACTIVE` 并开放驱动能力，不弹授权卡、没有倒计时、不等待任何真人点击。授权在 agent 与用户的自然语言对话里完成：agent 用 `sessionMode`（`unattended` / `key_steps`）声明本次会话模式，用 `userConfirmation` 记录已获得的确认，`session_status` 可查到模式与确认记录。这些是元数据记录，不是授权闸门。
+- 签名租约仍然有效：注入器只接受 `Gate` 签发的动作令牌。
 - 验证：
-  - `cargo test --test contracts actions_are_dry_run_until_authorized`：未授权时动作 `Denied` + `E_DRY_RUN`。
-  - `cargo test --test core gate_defaults_to_dry_run_and_human_takeover_revokes_token`：默认 `drive_enabled() == false`。
-  - 真机：`cargo test --test mcp_smoke -- --ignored --nocapture` 输出 `session_open: state="DRY_RUN" driveEnabled=false`、`dry-run screen_type refused="E_DRY_RUN"`。
+  - `cargo test --test agent_drive agent_opened_session_drives_without_a_human_interface_approval`：agent 打开的会话直接可驱动，动作既不返回 `E_DRY_RUN` 也不返回 `E_CONFIRM_REQUIRED`。
+  - `cargo test --test session_policy`：模式与确认记录有界、非法输入被拒绝。
+  - 真机：自启守护进程后 `session_open` 返回 `state=ACTIVE`、`driveEnabled=true`，无授权卡或倒计时；`session_status` 返回 `sessionMode` 与 `confirmations`。
 
 ## 3. 动作执行前重新核对目标，变了就拒绝
 
 - 落点：`crates/open-skydive/src/action.rs`（`ActionQueue::execute` 的 `FRESHNESS_CHECK`）、`crates/open-skydive/src/daemon.rs`（`resample_after_consent`）、`crates/open-skydive/src/frame.rs`（`resolve`）、`crates/open-skydive/src/windows/uia.rs`（`resolve`）
 - 做法：两层复核。
-  - 像素层：点击带 `frameId/baseSeq`，执行前重新采样；`FrameService::resolve` 在帧过期（`FRAME_TTL_MS`）、序号差超过 `MAX_SEQ_GAP`、或与最新帧差异超过 `MAX_CHANGED_RATIO` 时返回 `E_FRAME_EXPIRED`；确认等待结束后由 `resample_after_consent` 再采样一次，画面变了就拒绝。
+  - 像素层：点击带 `frameId/baseSeq`，执行前重新采样；`FrameService::resolve` 在帧过期（`FRAME_TTL_MS`）、序号差超过 `MAX_SEQ_GAP`、或与最新帧差异超过 `MAX_CHANGED_RATIO` 时返回 `E_FRAME_EXPIRED`；动作提交前由 `daemon.rs` 重新采样一次当前画面，画面变了就拒绝。
   - 语义层：`uia::resolve` 重新解析元素，元素引用过期（`MAX_ELEMENT_AGE_MS`）、角色或名称变化、矩形移动、属主进程提权时分别返回 `E_ELEMENT_STALE` / `E_ELEVATED_TARGET`。
 - 验证：
-  - `cargo test --test regressions consent_wait_resamples_before_dispatch`：画面变化时返回 `E_FRAME_EXPIRED`（该测试已通过注入缺陷验证会变红）。
+  - `cargo test --test core stale_changed_frame_is_rejected`：画面变化时返回 `E_FRAME_EXPIRED`。
   - `cargo test --test core stale_changed_frame_is_rejected`、`cargo test --test contracts stale_base_seq_is_rejected_before_executor`。
   - `cargo test action::tests::stale_action_never_reaches_injector`：过期动作的注入器调用次数为 0。
 
-## 4. 真人键鼠输入即接管
+## 4. 真人键鼠输入默认不暂停（可显式开启）
 
 - 落点：`crates/open-skydive/src/windows/watcher.rs`（`mouse_hook` / `keyboard_hook` / `record`）、`crates/open-skydive/src/security.rs`（`Gate::on_input`）
-- 做法：低层钩子用 `MSLLHF_INJECTED` / `LLKHF_INJECTED` 与 `INJECT_TAG`（`dwExtraInfo`）区分注入事件。只有非注入事件才会调用 `Gate::on_input(InputOrigin::Human)`：epoch 递增、`taken_over = true`、`drive_enabled = false`，并在钩子回调里同步释放注入器仍按住的键。`Unknown` 来源按 fail-safe 处理为接管。注入路径每个事件前都 `revalidate`，接管发生后剩余序列立即中止。
+- 做法（2026-12-17 新口径）：低层钩子仍用 `MSLLHF_INJECTED` / `LLKHF_INJECTED` 与 `INJECT_TAG`（`dwExtraInfo`）区分注入事件。真人输入默认不再暂停会话——`Gate::on_input` 在未显式开启 `pauseOnHumanInput` 时直接返回 `false`，会话保持 `ACTIVE`。显式开启后，非注入事件才触发暂停：epoch 递增、`drive_enabled = false`，并在钩子回调里同步释放注入器仍按住的键。人随时可以点状态框上的暂停或终止按钮，agent 也可以用 `session_control` 暂停或终止。注入路径每个事件前都 `revalidate`。
 - 验证：
   - 真机：`cargo test --test machine_acceptance -- --ignored --nocapture --test-threads=1` 中 `injected_input_is_never_classified_as_human` 输出 `injected event classified as: Some(Injected)`，且 `taken_over == false`、epoch 未推进（已实测通过）。
-  - 真机：`human_input_takes_over_immediately` 需要真人移动鼠标后运行，验证 `taken_over == true`、epoch 推进、后续动作为 `Aborted` + `E_TAKEN_OVER`（**本轮未运行**）。
-  - `cargo test --test core unknown_input_is_fail_safe_takeover`。
+  - `cargo test --test agent_drive physical_input_does_not_pause_by_default`：默认不暂停；显式开启后暂停。
+  - 真机：真实鼠标事件点状态框暂停按钮后 `session_status` 返回 `state=PAUSED`、`stopReason=hud_pause`；agent 调 `session_control(terminate)` 后返回 `state=TERMINATED`、`stopReason=agent_terminate`。
 
 ## 5. 审计不落盘画面，默认不记录键入的文本
 
@@ -50,6 +51,8 @@
   - `cargo test --test regressions screen_grab_result_carries_image_bytes_exactly_once`：图像字节在工具结果里只出现一次，且不进 `structuredContent`。
   - 落盘检查：仓库内图像文件数为 0（排除 `target/`），`%TEMP%` 无新增图像文件。
 
-## 与安全边界相关的保留决定
+## 运行态可视化（2026-12-17 新增要求）
 
-「真人鼠标移动即触发接管」被内部审查意见列为缺陷，但本项目保留它。理由：真人输入必须立即接管是硬约束，接管判定只在低层钩子里做，注入事件靠系统标志位与本项目标签识别，不存在被 agent 自身触发或清除的路径。删掉这条等于拆掉安全边界，而不是收紧它。
+- 落点：`crates/open-skydive/src/windows/hud.rs`（`RuntimeHud`）、`crates/open-skydive/src/visual.rs`（`HudState` / `control_at` / `border_color`）。
+- 做法：驱动期间显示持续动画的屏幕边框（每显示器四条点击穿透的分层窗口）、独立的 AI 指针图标（指示位置与点击动作，不移动用户硬件指针）、顶部灵动岛状态框（文案可由 agent 随时更新，带暂停与终止按钮）。所有 HUD 窗口默认排除在采集帧之外；`screen_grab(includeOverlay=true)` 仅在当次调用内包含，抓完立即恢复排除。
+- 验证：`cargo test --test visual_state`（文案有界且更新原子、按钮命中区域不重叠、边框配色随时间变化）；真机两张抓屏对比（默认不含 HUD / 显式包含 HUD）。
