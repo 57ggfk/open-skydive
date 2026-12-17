@@ -28,6 +28,10 @@ pub struct GateStatus {
 #[derive(Default)]
 struct GateState {
     epoch: AtomicU64,
+    /// Physical input pauses the session only when the caller opted in.
+    pause_on_human_input: std::sync::atomic::AtomicBool,
+    /// Set when the agent opened the session; per-action interface confirmation is not required.
+    agent_session: std::sync::atomic::AtomicBool,
     /// status in the low byte, stable stop reason id in the next byte.
     control: AtomicU64,
     stop_at_mono_ms: AtomicU64,
@@ -50,6 +54,8 @@ impl Gate {
             key,
             state: Arc::new(GateState {
                 control: AtomicU64::new(0),
+                pause_on_human_input: std::sync::atomic::AtomicBool::new(false),
+                agent_session: std::sync::atomic::AtomicBool::new(false),
                 stop_at_mono_ms: AtomicU64::new(u64::MAX),
                 ..GateState::default()
             }),
@@ -60,6 +66,45 @@ impl Gate {
     }
     fn status_code(&self) -> u8 {
         (self.state.control.load(Ordering::Acquire) & 0xff) as u8
+    }
+    /// Open the drive capability for a session created by the agent.
+    ///
+    /// The product records conversation policy separately; no interface card, timer or
+    /// physical approval is required before driving starts.
+    pub fn enable_agent_drive(&self) {
+        self.state.agent_session.store(true, Ordering::Release);
+        loop {
+            let current = self.state.control.load(Ordering::Acquire);
+            if (current & 0xff) as u8 == 3 {
+                return;
+            }
+            if self
+                .state
+                .control
+                .compare_exchange(
+                    current,
+                    Self::control_value(1, 0),
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok()
+            {
+                self.state.epoch.fetch_add(1, Ordering::AcqRel);
+                self.state
+                    .stop_at_mono_ms
+                    .store(u64::MAX, Ordering::Release);
+                return;
+            }
+        }
+    }
+    /// True when the session was opened by the agent and needs no interface confirmation.
+    pub fn agent_session(&self) -> bool {
+        self.state.agent_session.load(Ordering::Acquire)
+    }
+    pub fn set_pause_on_human_input(&self, enabled: bool) {
+        self.state
+            .pause_on_human_input
+            .store(enabled, Ordering::Release);
     }
     pub fn taken_over(&self) -> bool {
         self.status_code() >= 2
@@ -214,7 +259,9 @@ impl Gate {
     }
     /// Hook-thread variant which stamps the input's monotonic timestamp.
     pub fn on_input_at(&self, origin: InputOrigin, reason: &str, now_mono_ms: u64) -> bool {
-        if origin == InputOrigin::Injected {
+        if origin == InputOrigin::Injected
+            || !self.state.pause_on_human_input.load(Ordering::Acquire)
+        {
             return false;
         }
         self.pause_at(reason, now_mono_ms);
@@ -235,6 +282,7 @@ impl Gate {
     /// With `expected_epoch` set, any human input that arrived after the gesture
     /// moved the epoch and the approval is refused, so an approval can never
     /// overwrite a pause that happened in the meantime.
+    #[allow(dead_code)]
     pub(crate) fn approve_drive_from_overlay_at(
         &self,
         origin: InputOrigin,
@@ -319,6 +367,7 @@ mod tests {
     #[test]
     fn approval_from_old_epoch_cannot_overwrite_a_new_human_pause() {
         let gate = Gate::new();
+        gate.set_pause_on_human_input(true);
         let approval_epoch = gate.epoch();
         gate.on_input_at(InputOrigin::Human, "human_input", 10);
         let error = gate

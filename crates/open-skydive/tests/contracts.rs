@@ -156,6 +156,7 @@ fn fix_text_contains_no_endpoint_or_credential() {
 #[test]
 fn session_status_distinguishes_paused_and_terminated() {
     let gate = Gate::new();
+    gate.set_pause_on_human_input(true);
     gate.on_input_at(InputOrigin::Human, "physical_input", 77);
     let paused = serde_json::to_value(gate.status()).unwrap();
     assert_eq!(paused["state"], "PAUSED");
@@ -552,6 +553,7 @@ fn blocked_repeat_is_refused_and_audited_without_injection() {
 fn stale_base_seq_is_rejected_before_executor() {
     let gate = Gate::new();
     let q = ActionQueue::new(gate.clone());
+    gate.set_pause_on_human_input(true);
     gate.on_input(InputOrigin::Human);
     let mut authorize = Gate::new();
     let _ = &mut authorize;

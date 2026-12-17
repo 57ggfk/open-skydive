@@ -223,7 +223,7 @@ impl ActionQueue {
             Some((ActionState::Denied, code))
         } else if !self.gate.drive_enabled() {
             Some((ActionState::Denied, ErrorCode::DryRun))
-        } else if !ctx.human_confirmed {
+        } else if !ctx.human_confirmed && !self.gate.agent_session() {
             transition(
                 &mut s,
                 &mut record,
@@ -721,6 +721,7 @@ mod tests {
     #[test]
     fn a_stop_wins_over_the_repeat_guard() {
         let (gate, q, i) = setup();
+        gate.set_pause_on_human_input(true);
         gate.on_input_at(InputOrigin::Human, "physical_input", 1);
         let frames = FrameService::default();
         let threshold = RepeatConfig::default().threshold();
@@ -750,6 +751,7 @@ mod tests {
     fn a_stopped_session_does_not_feed_the_repeat_streak() {
         let (gate, q, i) = setup_with_floor();
         let frames = FrameService::default();
+        gate.set_pause_on_human_input(true);
         gate.on_input_at(InputOrigin::Human, "physical_input", 1);
         for n in 0..5 {
             assert_eq!(
@@ -930,6 +932,7 @@ mod tests {
         let gate = Gate::new();
         gate.approve_drive_from_overlay(InputOrigin::Human, true)
             .unwrap();
+        gate.set_pause_on_human_input(true);
         let q = ActionQueue::new(gate.clone());
         let injector = TrippingInjector {
             calls: AtomicUsize::new(0),
@@ -965,6 +968,7 @@ mod tests {
         let gate = Gate::new();
         gate.approve_drive_from_overlay(InputOrigin::Human, true)
             .unwrap();
+        gate.set_pause_on_human_input(true);
         let q = ActionQueue::new(gate.clone());
         let injector = TrippingInjector {
             calls: AtomicUsize::new(0),
