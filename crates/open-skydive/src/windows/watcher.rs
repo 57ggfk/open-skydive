@@ -698,18 +698,9 @@ fn observe_tray_menu(injected: bool, is_press: bool, is_release: bool, x: i32, y
 }
 
 /// Terminate a specific gate. Kept separate so the effect is testable without hooks.
+#[cfg(test)]
 pub(crate) fn terminate_with(gate: &Gate, reason: &str) {
     gate.terminate_at(reason, super::mono_ms());
-}
-
-/// Terminate the registered gate from a local control event.
-pub(crate) fn terminate_gate(reason: &str) {
-    let slot = GATE_SLOT.load(Ordering::Acquire);
-    if slot.is_null() {
-        return;
-    }
-    // SAFETY: the slot is a leaked Box<Gate> that is never freed.
-    terminate_with(unsafe { &*slot }, reason);
 }
 
 fn load_arming() -> Arming {
@@ -785,6 +776,27 @@ pub(crate) fn plan(
     steps
 }
 
+/// Apply pause/termination steps against the supplied gate. Shared by the hook path and
+/// deterministic unit tests; returns whether the held-input release step was reached.
+fn apply_gate_steps(gate: Option<&Gate>, steps: &[Step], now_mono_ms: u64) -> bool {
+    let mut release_held = false;
+    for step in steps {
+        match step {
+            Step::Pause => {
+                if let Some(gate) = gate {
+                    gate.on_input_at(InputOrigin::Human, "human_input", now_mono_ms);
+                }
+            }
+            Step::Terminate(reason) => {
+                if let Some(gate) = gate {
+                    gate.terminate_at(reason, now_mono_ms);
+                }
+            }
+            Step::ReleaseHeld => release_held = true,
+        }
+    }
+    release_held
+}
 /// Handle one observed event. Lock-free by construction.
 ///
 /// The effects run in the order plan returns: pause, then terminate, then release.
@@ -804,22 +816,13 @@ fn handle(injected: bool, event: GestureEvent, terminal: Option<&'static str>) {
 
     HUMAN_PENDING.store(true, Ordering::SeqCst);
 
-    for step in plan(injected, terminal, outcome) {
-        match step {
-            Step::Pause => {
-                let slot = GATE_SLOT.load(Ordering::Acquire);
-                if !slot.is_null() {
-                    // SAFETY: the slot is a leaked Box<Gate> that is never freed.
-                    unsafe { (*slot).on_input_at(InputOrigin::Human, "human_input", now) };
-                }
-            }
-            Step::Terminate(reason) => terminate_gate(reason),
-            Step::ReleaseHeld => {
-                if HELD_ACTIVE.load(Ordering::Acquire) {
-                    super::inject::release_held_from_hook();
-                }
-            }
-        }
+    let slot = GATE_SLOT.load(Ordering::Acquire);
+    // SAFETY: a non-null gate slot is a leaked Box<Gate> and is never freed.
+    let gate = (!slot.is_null()).then(|| unsafe { &*slot });
+    let steps = plan(injected, terminal, outcome);
+    let should_release = apply_gate_steps(gate, &steps, now);
+    if should_release && HELD_ACTIVE.load(Ordering::Acquire) {
+        super::inject::release_held_from_hook();
     }
 
     match outcome {
@@ -875,6 +878,27 @@ unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) 
     unsafe { CallNextHookEx(HHOOK::default(), code, wparam, lparam) }
 }
 
+fn escape_stop_reason(
+    tracker: &mut EscapeTracker,
+    injected: bool,
+    down: bool,
+    up: bool,
+    now: u64,
+) -> Option<&'static str> {
+    if injected {
+        return None;
+    }
+    let outcome = if up {
+        tracker.key_up();
+        EscapeOutcome::Ignored
+    } else if down {
+        tracker.key_down(now)
+    } else {
+        EscapeOutcome::Ignored
+    };
+    (outcome == EscapeOutcome::DoubleEscape).then_some("double_escape")
+}
+
 unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 {
         // SAFETY: for HC_ACTION the keyboard hook supplies a valid KBDLLHOOKSTRUCT.
@@ -889,20 +913,10 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
         // before the event is handled so the gate is already terminal when held
         // keys are released.
         let mut terminal: Option<&'static str> = None;
-        if !injected && info.vkCode == VK_ESCAPE {
+        if info.vkCode == VK_ESCAPE {
             let mut tracker = load_escape();
-            let outcome = if up {
-                tracker.key_up();
-                EscapeOutcome::Ignored
-            } else if down {
-                tracker.key_down(super::mono_ms())
-            } else {
-                EscapeOutcome::Ignored
-            };
+            terminal = escape_stop_reason(&mut tracker, injected, down, up, super::mono_ms());
             store_escape(tracker);
-            if outcome == EscapeOutcome::DoubleEscape {
-                terminal = Some("double_escape");
-            }
         }
 
         // Every key event revokes a half-finished consent gesture.
@@ -1379,6 +1393,192 @@ mod tests {
         assert_eq!(
             plan(false, None, GestureOutcome::Stop(4)),
             vec![Step::Pause, Step::Terminate("card_stop"), Step::ReleaseHeld]
+        );
+    }
+
+    #[test]
+    fn double_escape_stops_within_one_input_callback() {
+        let gate = Gate::new();
+        let mut tracker = EscapeTracker::default();
+        assert_eq!(
+            escape_stop_reason(&mut tracker, false, true, false, 1_000),
+            None
+        );
+        assert_eq!(
+            escape_stop_reason(&mut tracker, false, false, true, 1_050),
+            None
+        );
+        let terminal = escape_stop_reason(&mut tracker, false, true, false, 1_100);
+        assert_eq!(terminal, Some("double_escape"));
+        let steps = plan(false, terminal, GestureOutcome::Ignored);
+        assert!(apply_gate_steps(Some(&gate), &steps, 1_100));
+        assert_eq!(gate.status().state, "TERMINATED");
+        assert_eq!(gate.status().stop_reason.as_deref(), Some("double_escape"));
+    }
+
+    #[test]
+    fn injected_stop_is_ignored() {
+        let gate = Gate::new();
+        let mut tracker = EscapeTracker::default();
+        let first = escape_stop_reason(&mut tracker, true, true, false, 1_000);
+        let release = escape_stop_reason(&mut tracker, true, false, true, 1_050);
+        let second = escape_stop_reason(&mut tracker, true, true, false, 1_100);
+        assert_eq!(first, None);
+        assert_eq!(release, None);
+        assert_eq!(second, None);
+        let steps = plan(true, Some("double_escape"), GestureOutcome::Ignored);
+        assert!(
+            steps.is_empty(),
+            "an injected event must yield no local control effects"
+        );
+        assert!(!apply_gate_steps(Some(&gate), &steps, 1_100));
+        assert_eq!(gate.status().state, "DRY_RUN");
+        assert_eq!(gate.status().stop_reason, None);
+        use crate::action::{ActionContext, ActionQueue, ActionRequest};
+        use crate::frame::FrameService;
+        use crate::platform::{ActionOperation, InjectResult, InputInjector, SignedAction};
+        use crate::types::{Coord, Result, SkydiveError};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct CountingInjector(AtomicUsize);
+        impl InputInjector for CountingInjector {
+            fn inject(&self, _: &SignedAction, _: u64) -> Result<InjectResult> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(InjectResult {
+                    delivered: true,
+                    resolved: None,
+                    error: None,
+                })
+            }
+            fn release_all(&self) -> Result<()> {
+                Ok(())
+            }
+            fn pointer_position(&self) -> Result<Coord> {
+                Err(SkydiveError::new(ErrorCode::NotImplemented, "not needed"))
+            }
+        }
+        let injector = CountingInjector(AtomicUsize::new(0));
+        let queue = ActionQueue::new(gate);
+        let request = ActionRequest {
+            id: "injected-stop-followup".into(),
+            idempotency_key: "injected-stop-followup-key".into(),
+            operation: ActionOperation::Key {
+                keys: vec!["Enter".into()],
+            },
+            base_seq: None,
+            snapshot_epoch: None,
+            semantic_role: None,
+            semantic_name: None,
+            requires_confirm: true,
+        };
+        let record = queue
+            .execute(
+                request,
+                &FrameService::default(),
+                ActionContext {
+                    current_seq: 1,
+                    current_snapshot_epoch: 1,
+                    screen_changed_ratio: 0.0,
+                    now_mono_ms: 1_101,
+                    human_confirmed: false,
+                    input_origin: InputOrigin::Injected,
+                },
+                Some(&injector),
+            )
+            .unwrap();
+        assert_eq!(record.error_code.as_deref(), Some("E_DRY_RUN"));
+        assert_eq!(
+            injector.0.load(Ordering::SeqCst),
+            0,
+            "an injected stop gesture must never result in input injection"
+        );
+    }
+
+    #[test]
+    fn injected_click_is_neither_approval_nor_cancel() {
+        use crate::action::{ActionContext, ActionQueue, ActionRequest};
+        use crate::frame::FrameService;
+        use crate::platform::{ActionOperation, InjectResult, InputInjector, SignedAction};
+        use crate::types::{Coord, Result, SkydiveError};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct CountingInjector(AtomicUsize);
+        impl InputInjector for CountingInjector {
+            fn inject(&self, _: &SignedAction, _: u64) -> Result<InjectResult> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(InjectResult {
+                    delivered: true,
+                    resolved: None,
+                    error: None,
+                })
+            }
+            fn release_all(&self) -> Result<()> {
+                Ok(())
+            }
+            fn pointer_position(&self) -> Result<Coord> {
+                Err(SkydiveError::new(ErrorCode::NotImplemented, "not needed"))
+            }
+        }
+        let gate = Gate::new();
+        gate.approve_drive_from_overlay(InputOrigin::Human, true)
+            .unwrap();
+        let queue = ActionQueue::new(gate);
+        let injector = CountingInjector(AtomicUsize::new(0));
+        let arming = arming(42, 10_000);
+        let [approve, cancel, ..] = button_rects(arming.bounds);
+        for (rect, forbidden) in [(approve, Zone::Approve), (cancel, Zone::Cancel)] {
+            let (x, y) = centre(rect);
+            let mut state = GestureState::default();
+            observe(&mut state, &arming, true, GestureEvent::Press { x, y }, 10);
+            let outcome = observe(
+                &mut state,
+                &arming,
+                true,
+                GestureEvent::Release { x, y },
+                20,
+            );
+            if matches!(outcome, GestureOutcome::Approve(_)) {
+                let request = ActionRequest {
+                    id: "injected-consent".into(),
+                    idempotency_key: "injected-consent-key".into(),
+                    operation: ActionOperation::Key {
+                        keys: vec!["Enter".into()],
+                    },
+                    base_seq: None,
+                    snapshot_epoch: None,
+                    semantic_role: None,
+                    semantic_name: None,
+                    requires_confirm: true,
+                };
+                let _ = queue.execute(
+                    request,
+                    &FrameService::default(),
+                    ActionContext {
+                        current_seq: 1,
+                        current_snapshot_epoch: 1,
+                        screen_changed_ratio: 0.0,
+                        now_mono_ms: 20,
+                        human_confirmed: true,
+                        input_origin: InputOrigin::Injected,
+                    },
+                    Some(&injector),
+                );
+            }
+            assert_eq!(
+                injector.0.load(Ordering::SeqCst),
+                0,
+                "injected clicks must never dispatch input"
+            );
+            assert!(
+                !matches!(
+                    outcome,
+                    GestureOutcome::Approve(_) | GestureOutcome::Cancel(_)
+                ),
+                "injected {forbidden:?} click produced {outcome:?}"
+            );
+        }
+        assert_eq!(
+            injector.0.load(Ordering::SeqCst),
+            0,
+            "injected consent clicks never reach the injector"
         );
     }
 

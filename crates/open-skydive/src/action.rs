@@ -961,6 +961,43 @@ mod tests {
 
     /// A termination that lands while the action is executing is equally final.
     #[test]
+    fn stop_during_executing_action_yields_aborted() {
+        let gate = Gate::new();
+        gate.approve_drive_from_overlay(InputOrigin::Human, true)
+            .unwrap();
+        let q = ActionQueue::new(gate.clone());
+        let injector = TrippingInjector {
+            calls: AtomicUsize::new(0),
+            gate: gate.clone(),
+            terminate: false,
+        };
+        let record = run(
+            &q,
+            typed("spec-stop-exec", "spec-stop-exec-key", "same"),
+            &FrameService::default(),
+            100,
+            &injector,
+        );
+        assert_eq!(
+            injector.calls.load(Ordering::SeqCst),
+            1,
+            "the stop arrives after execution began"
+        );
+        assert_eq!(record.status, ActionState::Aborted);
+        assert_eq!(record.error_code.as_deref(), Some("E_TAKEN_OVER"));
+        assert!(
+            !q.audit()
+                .iter()
+                .any(|entry| entry.action_id == record.id && entry.state == ActionState::Done)
+        );
+        assert!(
+            q.audit()
+                .iter()
+                .any(|entry| entry.action_id == record.id && entry.state == ActionState::Aborted)
+        );
+    }
+
+    #[test]
     fn a_termination_during_execution_aborts_and_never_reports_done() {
         let gate = Gate::new();
         gate.approve_drive_from_overlay(InputOrigin::Human, true)

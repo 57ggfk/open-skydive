@@ -104,10 +104,43 @@ impl ConsentReceipt {
 }
 
 /// What the decision loop concluded.
+#[derive(Clone)]
 enum Decision {
     Approved(ConsentSignal),
     Cancelled,
     Expired,
+}
+
+fn evaluate_consent(
+    cancelled: bool,
+    terminated: bool,
+    signal: Option<ConsentSignal>,
+    now_mono_ms: u64,
+    deadline_mono_ms: u64,
+) -> Option<Decision> {
+    if cancelled || terminated {
+        Some(Decision::Cancelled)
+    } else if let Some(signal) = signal {
+        Some(Decision::Approved(signal))
+    } else if now_mono_ms >= deadline_mono_ms {
+        Some(Decision::Expired)
+    } else {
+        None
+    }
+}
+
+fn decision_signal(decision: Decision) -> Result<ConsentSignal> {
+    match decision {
+        Decision::Approved(signal) => Ok(signal),
+        Decision::Cancelled => Err(SkydiveError::new(
+            ErrorCode::ConfirmDenied,
+            "the local consent card was cancelled or the session was terminated; automation stays paused",
+        )),
+        Decision::Expired => Err(SkydiveError::new(
+            ErrorCode::ConfirmRequired,
+            "consent countdown expired without physical approval; automation stays paused",
+        )),
+    }
 }
 
 /// Layered overlay with a tray icon, driven by a dedicated UI thread.
@@ -289,17 +322,13 @@ impl WindowsOverlay {
         let mut last_countdown = u64::MAX;
         let decision = loop {
             let now = super::mono_ms();
-            if watcher.take_cancelled(generation) {
-                break Decision::Cancelled;
-            }
-            if self.gate.status().state == "TERMINATED" {
-                break Decision::Cancelled;
-            }
-            if let Some(signal) = watcher.take_consent(generation) {
-                break Decision::Approved(signal);
-            }
-            if now >= card.expires_at_mono_ms {
-                break Decision::Expired;
+            let cancelled = watcher.take_cancelled(generation);
+            let terminated = self.gate.status().state == "TERMINATED";
+            let signal = watcher.take_consent(generation);
+            if let Some(decision) =
+                evaluate_consent(cancelled, terminated, signal, now, card.expires_at_mono_ms)
+            {
+                break decision;
             }
             // The countdown only repaints; it never moves the deadline and never
             // approves anything.
@@ -330,22 +359,11 @@ impl WindowsOverlay {
             self.send_best_effort(UiCommand::Hide);
         }
 
-        match decision {
-            Decision::Approved(signal) => {
-                // Re-check the actual physical release signal; no timer, button or
-                // protocol response can mint a ConsentReceipt.
-                let receipt = ConsentReceipt::from_signal(signal);
-                self.approve_with_receipt(&receipt, card.expires_at_mono_ms)
-            }
-            Decision::Cancelled => Err(SkydiveError::new(
-                ErrorCode::ConfirmDenied,
-                "the local consent card was cancelled or the session was terminated; automation stays paused",
-            )),
-            Decision::Expired => Err(SkydiveError::new(
-                ErrorCode::ConfirmRequired,
-                "consent countdown expired without physical approval; automation stays paused",
-            )),
-        }
+        let signal = decision_signal(decision)?;
+        // Re-check the actual physical release signal; no timer, button or
+        // protocol response can mint a ConsentReceipt.
+        let receipt = ConsentReceipt::from_signal(signal);
+        self.approve_with_receipt(&receipt, card.expires_at_mono_ms)
     }
 
     fn show_card(&self, card: &OverlayCard, bounds: CardBounds, now_mono_ms: u64) -> Result<()> {
@@ -1051,6 +1069,98 @@ mod tests {
             countdown_ms: 25_000,
             expires_at_mono_ms: 25_000,
         }
+    }
+
+    fn assert_denial_never_reaches_injector(decision: Decision, expected: ErrorCode) {
+        use crate::action::{ActionContext, ActionQueue, ActionRequest};
+        use crate::frame::FrameService;
+        use crate::platform::{ActionOperation, InjectResult, InputInjector, SignedAction};
+        use crate::types::{Coord, Result as CoreResult, SkydiveError};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct CountingInjector(AtomicUsize);
+        impl InputInjector for CountingInjector {
+            fn inject(&self, _: &SignedAction, _: u64) -> CoreResult<InjectResult> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(InjectResult {
+                    delivered: true,
+                    resolved: None,
+                    error: None,
+                })
+            }
+            fn release_all(&self) -> CoreResult<()> {
+                Ok(())
+            }
+            fn pointer_position(&self) -> CoreResult<Coord> {
+                Err(SkydiveError::new(ErrorCode::NotImplemented, "not needed"))
+            }
+        }
+        let gate = Gate::new();
+        gate.approve_drive_from_overlay(InputOrigin::Human, true)
+            .unwrap();
+        let queue = ActionQueue::new(gate);
+        let injector = CountingInjector(AtomicUsize::new(0));
+        let decision_result = decision_signal(decision);
+        match decision_result {
+            Err(error) => assert_eq!(error.code, expected),
+            Ok(_signal) => {
+                let request = ActionRequest {
+                    id: "unexpected-approval".into(),
+                    idempotency_key: "unexpected-approval-key".into(),
+                    operation: ActionOperation::Key {
+                        keys: vec!["Enter".into()],
+                    },
+                    base_seq: None,
+                    snapshot_epoch: None,
+                    semantic_role: None,
+                    semantic_name: None,
+                    requires_confirm: true,
+                };
+                let _ = queue.execute(
+                    request,
+                    &FrameService::default(),
+                    ActionContext {
+                        current_seq: 1,
+                        current_snapshot_epoch: 1,
+                        screen_changed_ratio: 0.0,
+                        now_mono_ms: 0,
+                        human_confirmed: true,
+                        input_origin: InputOrigin::Injected,
+                    },
+                    Some(&injector),
+                );
+            }
+        }
+        assert_eq!(
+            injector.0.load(Ordering::SeqCst),
+            0,
+            "a denied consent outcome must never reach input injection"
+        );
+    }
+
+    #[test]
+    fn countdown_expiry_denies_and_never_injects() {
+        let decision =
+            evaluate_consent(false, false, None, 500, 500).expect("deadline is inclusive");
+        assert_denial_never_reaches_injector(decision.clone(), ErrorCode::ConfirmRequired);
+        assert!(
+            matches!(decision, Decision::Expired),
+            "expiry is denial, never approval"
+        );
+    }
+
+    #[test]
+    fn cancel_denies_and_requires_fresh_confirmation() {
+        let decision = evaluate_consent(true, false, None, 100, 500)
+            .expect("cancel ends the wait immediately");
+        assert_denial_never_reaches_injector(decision.clone(), ErrorCode::ConfirmDenied);
+        assert!(
+            matches!(decision, Decision::Cancelled),
+            "cancel is denial, never approval"
+        );
+        assert!(
+            evaluate_consent(false, false, None, 100, 500).is_none(),
+            "a later request without a new physical signal remains pending, not approved"
+        );
     }
 
     #[test]

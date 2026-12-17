@@ -170,6 +170,70 @@ fn session_status_distinguishes_paused_and_terminated() {
 }
 
 #[test]
+fn local_stop_terminates_without_external_roundtrip() {
+    use open_skydive::platform::{InjectResult, InputInjector, SignedAction};
+    use open_skydive::types::{Coord, Result, SkydiveError};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct NoInjection(AtomicUsize);
+    impl InputInjector for NoInjection {
+        fn inject(&self, _: &SignedAction, _: u64) -> Result<InjectResult> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(InjectResult {
+                delivered: true,
+                resolved: None,
+                error: None,
+            })
+        }
+        fn release_all(&self) -> Result<()> {
+            Ok(())
+        }
+        fn pointer_position(&self) -> Result<Coord> {
+            Err(SkydiveError::new(ErrorCode::NotImplemented, "not needed"))
+        }
+    }
+    let gate = Gate::new();
+    let queue = ActionQueue::new(gate.clone());
+    let injector = NoInjection(AtomicUsize::new(0));
+    gate.terminate_at("tray_stop", 77);
+    assert_eq!(
+        gate.status().state,
+        "TERMINATED",
+        "local stop state must change synchronously"
+    );
+    let request = ActionRequest {
+        id: "after-stop".into(),
+        idempotency_key: "after-stop-key".into(),
+        operation: ActionOperation::Key {
+            keys: vec!["Enter".into()],
+        },
+        base_seq: None,
+        snapshot_epoch: None,
+        semantic_role: None,
+        semantic_name: None,
+        requires_confirm: true,
+    };
+    let record = queue
+        .execute(
+            request,
+            &FrameService::default(),
+            ActionContext {
+                current_seq: 1,
+                current_snapshot_epoch: 1,
+                screen_changed_ratio: 0.0,
+                now_mono_ms: 78,
+                human_confirmed: false,
+                input_origin: InputOrigin::Injected,
+            },
+            Some(&injector),
+        )
+        .unwrap();
+    assert_eq!(record.status, ActionState::Aborted);
+    assert_eq!(record.error_code.as_deref(), Some("E_TAKEN_OVER"));
+    assert_eq!(injector.0.load(Ordering::SeqCst), 0);
+    assert!(!gate.drive_enabled());
+}
+
+#[test]
 fn audit_contains_metadata_not_typed_text() {
     let mut a = open_skydive::action::AuditLog::default();
     a.append(1, "id", ActionState::Done, None, Some(4), 1);
