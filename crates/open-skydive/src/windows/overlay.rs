@@ -1,5 +1,10 @@
 //! Native layered consent overlay and tray icon.
 //!
+//! The consent-card path is deprecated: an agent session is drive-capable as soon as
+//! it is opened, so no card, countdown or physical approval is reachable from MCP. The
+//! code below is retained only for the local tray Stop panel and its regression tests;
+//! the unused parts carry an explicit `#[allow(dead_code)]` instead of being deleted.
+//!
 //! The overlay window is excluded from screen capture (WDA_EXCLUDEFROMCAPTURE) so a
 //! captured frame never contains the consent card or the stopped-session hint. All
 //! window work happens on a dedicated UI thread that owns the window and pumps its own
@@ -47,10 +52,12 @@ const TRAY_MESSAGE: u32 = 0x0400 + 1;
 
 /// How long a UI command may wait for the UI thread before the caller fails closed.
 const UI_REPLY_TIMEOUT_MS: u64 = 2_000;
+#[allow(dead_code)]
 const STOP_STATUS: &str =
     "STOPPED - this session is terminated. Nothing is being driven and nothing can resume it.";
 
 /// Request sent to the UI thread.
+#[allow(dead_code)]
 enum UiCommand {
     /// Report what the desktop shows for the live card, without touching input.
     Probe,
@@ -83,11 +90,13 @@ struct UiReply {
 /// The inner value is private to this module and can only be minted from a watcher
 /// signal, which in turn can only come from a low-level input hook.
 #[derive(Debug)]
+#[allow(dead_code)]
 pub struct ConsentReceipt {
     generation: u64,
     epoch: u64,
 }
 
+#[allow(dead_code)]
 impl ConsentReceipt {
     /// The only way to mint a receipt: a physical signal from the input watcher.
     fn from_signal(signal: ConsentSignal) -> Self {
@@ -105,12 +114,14 @@ impl ConsentReceipt {
 
 /// What the decision loop concluded.
 #[derive(Clone)]
+#[allow(dead_code)]
 enum Decision {
     Approved(ConsentSignal),
     Cancelled,
     Expired,
 }
 
+#[allow(dead_code)]
 fn evaluate_consent(
     cancelled: bool,
     terminated: bool,
@@ -129,6 +140,7 @@ fn evaluate_consent(
     }
 }
 
+#[allow(dead_code)]
 fn decision_signal(decision: Decision) -> Result<ConsentSignal> {
     match decision {
         Decision::Approved(signal) => Ok(signal),
@@ -147,6 +159,7 @@ fn decision_signal(decision: Decision) -> Result<ConsentSignal> {
 pub struct WindowsOverlay {
     commands: Sender<UiCommand>,
     replies: Mutex<Receiver<UiReply>>,
+    #[allow(dead_code)]
     gate: Gate,
     /// Guards the UI thread handle; joined on drop.
     thread: Mutex<Option<std::thread::JoinHandle<()>>>,
@@ -234,6 +247,7 @@ impl WindowsOverlay {
     }
 
     /// Ask the UI thread what the desktop currently shows for the card window.
+    #[allow(dead_code)]
     fn probe(&self) -> Result<Value> {
         self.commands.send(UiCommand::Probe).map_err(|_| {
             SkydiveError::new(
@@ -271,6 +285,7 @@ impl WindowsOverlay {
     /// no earlier desktop click can count and no invisible card can be approved.
     /// Returns `Ok(true)` only when a physical press and release both landed in the
     /// Approve button before the deadline.
+    #[allow(dead_code)]
     pub(crate) fn request_consent(
         &self,
         card: &OverlayCard,
@@ -379,6 +394,7 @@ impl WindowsOverlay {
 
     /// Approve driving using a receipt. A caller-forged value cannot reach here:
     /// `ConsentReceipt` has no public constructor and no protocol path creates one.
+    #[allow(dead_code)]
     fn approve_with_receipt(
         &self,
         receipt: &ConsentReceipt,

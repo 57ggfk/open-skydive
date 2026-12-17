@@ -404,6 +404,7 @@ pub struct InputWatcher {
     gate: Gate,
     thread_id: Arc<AtomicU32>,
     running: Arc<AtomicBool>,
+    #[allow(dead_code)]
     next_generation: AtomicU64,
 }
 
@@ -520,6 +521,7 @@ impl InputWatcher {
     ///
     /// Returns the generation the caller must present to `take_consent`. Any press
     /// recorded before this call is discarded, so a stale click can never approve.
+    #[allow(dead_code)]
     pub(crate) fn arm_consent(&self, bounds: CardBounds, deadline_mono_ms: u64) -> u64 {
         let generation = self.next_generation.fetch_add(1, Ordering::SeqCst) + 1;
         // Discard anything a previous card may have left behind.
@@ -537,6 +539,7 @@ impl InputWatcher {
     }
 
     /// Disarm the consent window without consuming an approval.
+    #[allow(dead_code)]
     pub(crate) fn disarm_consent(&self) {
         ARMED_GEN.store(0, Ordering::SeqCst);
         PRESS_GEN.store(0, Ordering::SeqCst);
@@ -546,6 +549,7 @@ impl InputWatcher {
     }
 
     /// True when the live card recorded a physical Cancel for exactly `generation`.
+    #[allow(dead_code)]
     pub(crate) fn take_cancelled(&self, generation: u64) -> bool {
         if generation != 0 && CANCEL_GEN.load(Ordering::SeqCst) == generation {
             CANCEL_GEN.store(0, Ordering::SeqCst);
@@ -562,6 +566,7 @@ impl InputWatcher {
     ///
     /// Returns `None` unless a physical press and a physical release both landed in
     /// the Approve button, for this generation, before its deadline.
+    #[allow(dead_code)]
     pub(crate) fn take_consent(&self, generation: u64) -> Option<ConsentSignal> {
         if generation == 0 || CANCEL_GEN.load(Ordering::SeqCst) == generation {
             return None;
