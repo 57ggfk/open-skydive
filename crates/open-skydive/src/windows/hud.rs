@@ -104,7 +104,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
             UI_GATE.with(|slot| {
                 if let Some(gate) = slot.borrow().as_ref() {
                     if action == "pause" {
-                        gate.pause_at("hud_pause", super::mono_ms());
+                        if gate.status().state == "PAUSED" {
+                            let _ = gate.resume();
+                        } else {
+                            gate.pause_at("hud_pause", super::mono_ms());
+                        }
                     } else {
                         gate.terminate_at("hud_terminate", super::mono_ms());
                     }
@@ -450,9 +454,14 @@ impl View {
         self.island.text(label, rect(40, 10, 430, 32), 0x00E7CE71);
         self.island
             .text(&self.state.text, rect(40, 34, 430, 68), 0x00F5F4F2);
-        self.island.fill(rect(448, 12, 512, 68), (73, 65, 55));
+        let (toggle_label, toggle_colour) = if status.state == "PAUSED" {
+            ("Resume", (60, 120, 60))
+        } else {
+            ("Pause", (73, 65, 55))
+        };
+        self.island.fill(rect(448, 12, 512, 68), toggle_colour);
         self.island
-            .text("Pause", rect(457, 12, 510, 68), 0x00FFFFFF);
+            .text(toggle_label, rect(457, 12, 510, 68), 0x00FFFFFF);
         self.island.fill(rect(528, 12, 592, 68), (69, 55, 125));
         self.island.text("Stop", rect(540, 12, 590, 68), 0x00FFFFFF);
         self.island.present()?;
@@ -501,7 +510,7 @@ impl View {
                 & WS_EX_TRANSPARENT.0
                 != 0;
         }
-        json!({"visible":unsafe{IsWindowVisible(self.island.hwnd)}.as_bool(),"state":gate.status().state,"animationFrames":self.frames,"captureExcluded":excluded,"includeOverlay":self.include,"clickThrough":through,"islandRect":[r.left,r.top,r.right,r.bottom],"text":self.state.text,"pointer":self.state.pointer,"lastRenderError":self.last_error})
+        json!({"visible":unsafe{IsWindowVisible(self.island.hwnd)}.as_bool(),"islandHwnd":self.island.hwnd.0 as i64,"islandTitle":"Open Skydive - agent status","state":gate.status().state,"animationFrames":self.frames,"captureExcluded":excluded,"includeOverlay":self.include,"clickThrough":through,"islandRect":[r.left,r.top,r.right,r.bottom],"text":self.state.text,"pointer":self.state.pointer,"lastRenderError":self.last_error})
     }
 }
 fn run(gate: Gate, rx: Receiver<Command>, ready: Sender<Result<()>>) {

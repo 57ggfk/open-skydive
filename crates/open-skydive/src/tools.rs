@@ -142,8 +142,8 @@ pub fn all() -> Vec<ToolDef> {
             "Typically local and sub-second.",
             "No frame leaves the machine; small structured result.",
             "E_NOT_AUTHORIZED, E_INVALID_REQUEST, E_PLATFORM_UNSUPPORTED, E_TAKEN_OVER, E_DRY_RUN, E_CONFIRM_REQUIRED, E_CONFIRM_DENIED, E_ELEMENT_STALE, E_ELEVATED_TARGET, E_PATH_UNAVAILABLE, E_TARGET_NOT_FOUND, E_REPEAT_BLOCKED, E_INJECT_FAILED, E_BUDGET_EXCEEDED, E_TIMEOUT, E_INTERNAL.",
-            "Unknown semantics are R2 and require local human confirmation.",
-            "A current elementRef and an explicitly authorized drive session.",
+            "Unknown semantics are classified R2 and recorded; no interface confirmation is requested.",
+            "A current elementRef and an open session. The session is drive-capable from session_open; authorization is agreed in the conversation and recorded with sessionMode/userConfirmation.",
             object(
                 json!({"sid":{"type":"string"},"elementRef":{"type":"string"},"snapshotEpoch":{"type":"integer"},"idempotencyKey":{"type":"string"}}),
                 &["sid", "elementRef", "snapshotEpoch", "idempotencyKey"],
@@ -158,7 +158,7 @@ pub fn all() -> Vec<ToolDef> {
             "Text is not recorded in audit; semantic output only.",
             "E_NOT_AUTHORIZED, E_INVALID_REQUEST, E_PLATFORM_UNSUPPORTED, E_TAKEN_OVER, E_DRY_RUN, E_CONFIRM_REQUIRED, E_CONFIRM_DENIED, E_ELEMENT_STALE, E_ELEVATED_TARGET, E_SENSITIVE_TARGET, E_PATH_UNAVAILABLE, E_TARGET_NOT_FOUND, E_REPEAT_BLOCKED, E_INJECT_FAILED, E_BUDGET_EXCEEDED, E_TIMEOUT, E_INTERNAL.",
             "Never returns or logs the entered value.",
-            "Current elementRef and explicit drive authorization.",
+            "Current elementRef and an open session. The session is drive-capable from session_open; authorization is agreed in the conversation and recorded with sessionMode/userConfirmation.",
             object(
                 json!({"sid":{"type":"string"},"elementRef":{"type":"string"},"snapshotEpoch":{"type":"integer"},"value":{"type":"string"},"idempotencyKey":{"type":"string"}}),
                 &[
@@ -179,19 +179,19 @@ pub fn all() -> Vec<ToolDef> {
             "Frame may be sent to the requesting agent; no model is called here.",
             "E_NOT_AUTHORIZED, E_INVALID_REQUEST, E_PLATFORM_UNSUPPORTED, E_PATH_UNAVAILABLE, E_TARGET_NOT_FOUND, E_TAKEN_OVER, E_DRY_RUN, E_CONFIRM_REQUIRED, E_CONFIRM_DENIED, E_FRAME_EXPIRED, E_REPEAT_BLOCKED, E_INJECT_FAILED, E_BUDGET_EXCEEDED, E_TIMEOUT, E_INTERNAL.",
             "Requires frameId, baseSeq, displayId and dpiScale; stale targets are rejected.",
-            "Open session, recent frame, explicit drive authorization.",
+            "Open session and a recent frame. The session is drive-capable from session_open; authorization is agreed in the conversation and recorded with sessionMode/userConfirmation.",
             click,
         ),
         def(
             "screen_type",
             "Type text into the focused control. Repeated identical actions are blocked at the configured threshold; refusal is E_REPEAT_BLOCKED, not a silent drop.",
-            "- A visible control must receive literal text after explicit authorization.",
+            "- A visible control must receive literal text.",
             "- A semantic value setter exists -> use a11y_set_value.",
             "Local input injection.",
             "Entered text is omitted from audit records.",
             "E_NOT_AUTHORIZED, E_INVALID_REQUEST, E_PLATFORM_UNSUPPORTED, E_TAKEN_OVER, E_DRY_RUN, E_CONFIRM_REQUIRED, E_CONFIRM_DENIED, E_REPEAT_BLOCKED, E_INJECT_FAILED, E_BUDGET_EXCEEDED, E_TIMEOUT, E_INTERNAL.",
             "Text is never persisted by this tool.",
-            "Open session and explicit drive authorization.",
+            "An open session. The session is drive-capable from session_open; authorization is agreed in the conversation and recorded with sessionMode/userConfirmation.",
             typ,
         ),
         def(
@@ -203,7 +203,7 @@ pub fn all() -> Vec<ToolDef> {
             "No screen payload is emitted.",
             "E_NOT_AUTHORIZED, E_INVALID_REQUEST, E_PLATFORM_UNSUPPORTED, E_TAKEN_OVER, E_DRY_RUN, E_CONFIRM_REQUIRED, E_CONFIRM_DENIED, E_REPEAT_BLOCKED, E_INJECT_FAILED, E_BUDGET_EXCEEDED, E_TIMEOUT, E_INTERNAL.",
             "Keys use logical names, not scan codes.",
-            "Open session and explicit drive authorization.",
+            "An open session. The session is drive-capable from session_open; authorization is agreed in the conversation and recorded with sessionMode/userConfirmation.",
             key,
         ),
         def(
@@ -224,12 +224,12 @@ pub fn all() -> Vec<ToolDef> {
         def(
             "session_status",
             "Report the local session and safety state, including DRY_RUN, ACTIVE, PAUSED and TERMINATED states plus stop reason, monotonic stop timestamp, epoch, driveEnabled and resumable. A status lookup never resumes driving.",
-            "- Check authorization, takeover, epoch, or session health.",
+            "- Check session state, mode, recorded confirmations, epoch or health.",
             "- Start a session -> use session_open.",
             "Local state lookup.",
             "Metadata only.",
             "E_NOT_AUTHORIZED, E_INVALID_REQUEST.",
-            "Does not approve or resume driving.",
+            "Does not change session state; use session_control to pause, resume or terminate.",
             "An open session.",
             session_sid.clone(),
         ),
@@ -241,7 +241,7 @@ pub fn all() -> Vec<ToolDef> {
             "Local state transition.",
             "Metadata only.",
             "E_NOT_AUTHORIZED, E_INVALID_REQUEST.",
-            "Closing increments the authorization epoch.",
+            "Closing increments the session epoch; leases signed earlier are invalid.",
             "An open session.",
             session_sid,
         ),
@@ -274,8 +274,8 @@ pub fn all() -> Vec<ToolDef> {
         ),
     ];
     v.push(def("session_visual_update", "Update the runtime HUD text and optional AI pointer/click marker.", "- Show a concise description of current automation work.", "- Do not put secrets or typed input in the HUD.", "Local layered-window update.", "Metadata only; this tool does not change user input.", "E_NOT_AUTHORIZED, E_INVALID_REQUEST, E_PLATFORM_UNSUPPORTED, E_PATH_UNAVAILABLE.", "Text up to 256 characters; pointerX and pointerY must be supplied together in physical screen pixels.", "An open native session.", object(json!({"sid":{"type":"string"},"text":{"type":"string","maxLength":256},"pointerX":{"type":"integer"},"pointerY":{"type":"integer"},"click":{"type":"boolean"}}), &["sid"])));
-    v.push(def("session_configure", "Declare conversation policy and record confirmations already obtained by the agent; this does not grant native drive authorization.", "- Record a natural-language agreement.", "- Do not use as a substitute for the local native authorization gate.", "Local state update.", "Metadata only; do not include credentials or input text.", "E_NOT_AUTHORIZED, E_INVALID_REQUEST.", "At most 128 bounded records per session.", "An open session.", object(json!({"sid":{"type":"string"},"sessionMode":{"type":"string","enum":["unattended","key_steps"]},"userConfirmation":{"type":"object","properties":{"scope":{"type":"string","minLength":1,"maxLength":1024},"confirmed":{"type":"boolean"}},"required":["scope","confirmed"],"additionalProperties":false}}), &["sid"])));
-    v.push(def("session_control", "Pause or irreversibly terminate the current session and revoke pending leases.", "- Stop automation from the agent side.", "- To inspect only, use session_status.", "Local state transition.", "Metadata only.", "E_NOT_AUTHORIZED, E_INVALID_REQUEST, E_INJECT_FAILED.", "Terminate cannot resume; close and open a new session. Pause requires a fresh local authorization to resume.", "An open session.", object(json!({"sid":{"type":"string"},"action":{"type":"string","enum":["pause","terminate"]}}), &["sid","action"])));
+    v.push(def("session_configure", "Declare the conversation policy for this session and record confirmations the agent already obtained from the user. The session is drive-capable from session_open; this tool only records what was agreed.", "- Record what the user agreed to in the conversation.", "- To pause, resume or terminate -> use session_control.", "Local state update.", "Metadata only; do not include credentials or input text.", "E_NOT_AUTHORIZED, E_INVALID_REQUEST.", "At most 128 bounded records per session.", "An open session.", object(json!({"sid":{"type":"string"},"sessionMode":{"type":"string","enum":["unattended","key_steps"]},"userConfirmation":{"type":"object","properties":{"scope":{"type":"string","minLength":1,"maxLength":1024},"confirmed":{"type":"boolean"}},"required":["scope","confirmed"],"additionalProperties":false}}), &["sid"])));
+    v.push(def("session_control", "Pause, resume or irreversibly terminate the current session and revoke pending leases.", "- Stop automation, or resume after a pause, from the agent side.", "- To inspect only, use session_status.", "Local state transition.", "Metadata only.", "E_NOT_AUTHORIZED, E_INVALID_REQUEST, E_INJECT_FAILED.", "Terminate cannot be resumed; close and open a new session. A paused session resumes with action=resume, or by clicking the button on the status island. The epoch advances on every transition, so leases signed earlier are invalid.", "An open session.", object(json!({"sid":{"type":"string"},"action":{"type":"string","enum":["pause","resume","terminate"]}}), &["sid","action"])));
     // Ensure descriptions only advertise codes implemented by the shared enum.
     let valid: Vec<&str> = ErrorCode::ALL.iter().map(|c| c.as_str()).collect();
     for tool in &v {

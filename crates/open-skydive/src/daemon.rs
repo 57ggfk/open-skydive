@@ -337,10 +337,11 @@ impl Daemon {
                         Some("terminate") => s
                             .gate
                             .terminate_at("agent_terminate", crate::windows::mono_ms()),
+                        Some("resume") => s.gate.resume()?,
                         _ => {
                             return Err(SkydiveError::new(
                                 ErrorCode::InvalidRequest,
-                                "action must be pause or terminate",
+                                "action must be pause, resume or terminate",
                             ));
                         }
                     }
@@ -495,7 +496,7 @@ impl Daemon {
                             if !s.gate.drive_enabled() {
                                 return Err(SkydiveError::new(
                                     ErrorCode::DryRun,
-                                    "drive requires session_open(enableDrive=true) and local physical approval",
+                                    "the session is not driving right now; it is paused, terminated or was never opened",
                                 ));
                             }
                             let operation = match name {
@@ -538,7 +539,13 @@ impl Daemon {
                                     false,
                                 )?;
                                 current_seq = s.frames.latest().map_or(0, |f| f.seq);
-                                ratio = s.frames.latest().map_or(1.0, |f| f.changed_ratio);
+                                // Compare the action's own frame with this observation: an
+                                // unchanged re-sample is not published, so the newest
+                                // published frame still carries its own stale ratio.
+                                ratio = s
+                                    .frames
+                                    .change_since(&target.frame_id, target.base_seq)
+                                    .unwrap_or(1.0);
                             }
                             if let ActionOperation::Invoke { element_ref }
                             | ActionOperation::SetValue { element_ref, .. } = &operation

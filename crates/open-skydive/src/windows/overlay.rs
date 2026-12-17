@@ -10,10 +10,10 @@
 //! window work happens on a dedicated UI thread that owns the window and pumps its own
 //! messages, so the adapter never claims `Send`/`Sync` for a raw HWND.
 //!
-//! Consent is granted only by a physical press-and-release inside the Approve button
-//! of the live card generation. No timer, no window message, no Continue button and
-//! no protocol response can mint a `ConsentReceipt`: only a watcher signal can, and
-//! the watcher only produces one from real hardware input.
+//! Legacy path, kept for regression tests only: within this module a `ConsentReceipt`
+//! is minted only by a physical press-and-release inside the Approve button of the live
+//! card generation. An agent session never reaches this code — it is drive-capable from
+//! `session_open`, and a pause is resumed with `Gate::resume`.
 use super::watcher::{
     CARD_HEIGHT, CARD_MARGIN, CARD_WIDTH, CardBounds, ConsentSignal, InputWatcher, arm_tray_menu,
     button_rects, card_bounds, disarm_tray_menu,

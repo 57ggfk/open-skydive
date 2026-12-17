@@ -224,6 +224,30 @@ impl FrameService {
         Ok(false)
     }
 
+    /// How much the newest observation differs from the frame an action is bound to.
+    ///
+    /// The bound frame's own `changed_ratio` describes how it differed from its
+    /// predecessor, and the first frame of a session has none, so it is 1.0. An
+    /// unchanged re-sample is not published, so reading the newest published frame back
+    /// would report that stale value as a change that never happened. This compares the
+    /// action's own frame against the latest observation instead.
+    ///
+    /// `None` means the bound frame is no longer buffered and the action must be refused.
+    pub fn change_since(&self, frame_id: &str, seq: u64) -> Option<f32> {
+        let frame = self
+            .frames
+            .iter()
+            .find(|f| f.id == frame_id && f.seq == seq)?;
+        let latest = self.last_source.as_ref()?;
+        if frame.src_width != latest.width
+            || frame.src_height != latest.height
+            || frame.raw_rgba.len() != latest.rgba.len()
+        {
+            return Some(1.0);
+        }
+        Some(changed_ratio_frames_against(&frame.raw_rgba, &latest.rgba))
+    }
+
     pub fn latest(&self) -> Option<&Frame> {
         self.frames.back()
     }
@@ -326,6 +350,17 @@ fn changed_ratio(a: &RawFrame, b: &RawFrame) -> f32 {
         .0
         .iter()
         .zip(b.rgba.as_chunks::<4>().0.iter())
+        .filter(|(x, y)| x.iter().zip(y.iter()).any(|(u, v)| u.abs_diff(*v) > 8))
+        .count();
+    changed as f32 / pixels as f32
+}
+fn changed_ratio_frames_against(stored: &[u8], newest: &[u8]) -> f32 {
+    let pixels = (stored.len() / 4).max(1);
+    let changed = stored
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(newest.as_chunks::<4>().0.iter())
         .filter(|(x, y)| x.iter().zip(y.iter()).any(|(u, v)| u.abs_diff(*v) > 8))
         .count();
     changed as f32 / pixels as f32

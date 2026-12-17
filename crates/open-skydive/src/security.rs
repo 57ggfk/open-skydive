@@ -163,6 +163,48 @@ impl Gate {
     fn control_value(status: u8, reason: u8) -> u64 {
         u64::from(status) | (u64::from(reason) << 8)
     }
+    /// Resume a paused session.
+    ///
+    /// Only PAUSED resumes: a terminated session can never be resumed, and an already
+    /// active one is not a resume. The epoch advances, so every lease signed before the
+    /// pause stays invalid and the next action must be signed afresh.
+    pub fn resume(&self) -> Result<()> {
+        loop {
+            let current = self.state.control.load(Ordering::Acquire);
+            match (current & 0xff) as u8 {
+                2 => {}
+                3 => {
+                    return Err(SkydiveError::new(
+                        ErrorCode::ConfirmDenied,
+                        "a terminated session cannot be resumed; open a new session",
+                    ));
+                }
+                _ => {
+                    return Err(SkydiveError::new(
+                        ErrorCode::InvalidRequest,
+                        "only a paused session can be resumed",
+                    ));
+                }
+            }
+            if self
+                .state
+                .control
+                .compare_exchange(
+                    current,
+                    Self::control_value(1, 0),
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok()
+            {
+                self.state.epoch.fetch_add(1, Ordering::AcqRel);
+                self.state
+                    .stop_at_mono_ms
+                    .store(u64::MAX, Ordering::Release);
+                return Ok(());
+            }
+        }
+    }
     /// Enter an explicit paused state, without waiting for a mutex.
     pub fn pause_at(&self, reason: &str, now_mono_ms: u64) {
         loop {
@@ -284,6 +326,11 @@ impl Gate {
         self.approve_drive_from_overlay_at(origin, approved, None)
     }
 
+    /// Legacy overlay approval, reachable only from the deprecated consent-card path.
+    ///
+    /// An agent session never reaches this: it is drive-capable from `session_open`, and
+    /// pause is resumed with `Gate::resume`.
+    ///
     /// Apply a physical approval, optionally bound to the epoch the hook observed
     /// when the approval gesture landed.
     ///
@@ -300,7 +347,7 @@ impl Gate {
         if origin != InputOrigin::Human || !approved {
             return Err(SkydiveError::new(
                 ErrorCode::ConfirmDenied,
-                "drive authorization requires a physical human approval on the local overlay",
+                "legacy overlay path only: this approval is unreachable for an agent session, which is drive-capable as soon as it is opened",
             ));
         }
         loop {
