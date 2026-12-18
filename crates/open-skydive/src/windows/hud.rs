@@ -402,12 +402,14 @@ impl Layer {
         self.present_region(canvas, None)
     }
 
-    /// Copy and submit only `dirty` (x, y, w, h) of the canvas, in window-local pixels.
+    /// Copy only `dirty` (x, y, w, h) of the canvas into the DIB, in window-local
+    /// pixels, then submit the whole window.
     ///
-    /// A steady island repaints only its breathing dot, so submitting the whole island
-    /// would copy and composite the entire window for a few dozen changed pixels. The
-    /// region is clamped to the window, so an out-of-range region can never read past
-    /// the DIB.
+    /// A steady island repaints only its breathing dot, so copying the entire canvas
+    /// would move the whole window for a few dozen changed pixels. The window itself is
+    /// always submitted at its full geometry, because `UpdateLayeredWindow` redefines
+    /// the window from the position and size it is given. The region is clamped to the
+    /// window, so an out-of-range region can never read past the DIB.
     fn present_region(
         &mut self,
         canvas: &Canvas,
@@ -417,27 +419,25 @@ impl Layer {
         if canvas.data.len() != full {
             return Err(unavailable("HUD layer size changed under the canvas"));
         }
-        let (rx, ry, rw, rh) = match dirty {
+        // The window always keeps its full geometry: `UpdateLayeredWindow` redefines the
+        // window from the position and size it is given, so a sub-region would shrink
+        // the island to that region. `dirty` only limits which rows are copied into the
+        // DIB, which leaves the previous frame intact everywhere else.
+        let (point, size, src) = present_geometry(&self.rect, dirty);
+        let (rx, ry) = (src.x, src.y);
+        let (rw, rh) = match dirty {
             Some((x, y, w, h)) => {
-                let x0 = x.clamp(0, self.width());
-                let y0 = y.clamp(0, self.height());
                 let x1 = (x + w).clamp(0, self.width());
                 let y1 = (y + h).clamp(0, self.height());
-                if x1 <= x0 || y1 <= y0 {
-                    return Ok(());
-                }
-                (x0, y0, x1 - x0, y1 - y0)
+                ((x1 - rx).max(0), (y1 - ry).max(0))
             }
-            None => (0, 0, self.width(), self.height()),
+            None => (self.width(), self.height()),
         };
+        if rw <= 0 || rh <= 0 {
+            return Ok(());
+        }
         let stride = self.width() as usize * 4;
         let row = rw as usize * 4;
-        let point = POINT {
-            x: self.rect.left + rx,
-            y: self.rect.top + ry,
-        };
-        let size = SIZE { cx: rw, cy: rh };
-        let src = POINT { x: rx, y: ry };
         let blend = BLENDFUNCTION {
             BlendOp: 0,
             BlendFlags: 0,
@@ -634,6 +634,36 @@ fn validated_state(current: &HudState, args: &Value, target: &RECT) -> Result<Hu
         ));
     }
     Ok(candidate)
+}
+
+/// The geometry one present submits to `UpdateLayeredWindow`.
+///
+/// `UpdateLayeredWindow` is not a partial compositor: it redefines the whole window
+/// from `pptDst` and `psize`. Submitting a sub-region therefore resizes the window
+/// down to that region and everything outside it disappears. The submitted geometry
+/// must always be the full window; `dirty` only says which rows still need copying
+/// into the DIB, which keeps the previous frame everywhere else.
+fn present_geometry(window: &RECT, dirty: Option<(i32, i32, i32, i32)>) -> (POINT, SIZE, POINT) {
+    // Only the origin of the dirty region is needed here; its extent is recomputed by
+    // the caller, which owns the window size it copies rows for.
+    let (rx, ry) = match dirty {
+        Some((x, y, _, _)) => (
+            x.clamp(0, window.right - window.left),
+            y.clamp(0, window.bottom - window.top),
+        ),
+        None => (0, 0),
+    };
+    (
+        POINT {
+            x: window.left,
+            y: window.top,
+        },
+        SIZE {
+            cx: window.right - window.left,
+            cy: window.bottom - window.top,
+        },
+        POINT { x: rx, y: ry },
+    )
 }
 
 /// Where the island window sits on the display it is placed on.
@@ -2597,6 +2627,49 @@ mod tests {
             validated_state(&live, &json!({"pointerX":2100,"pointerY":500}), &target).is_err(),
             "a point in the gap between displays must be refused"
         );
+    }
+
+    /// A present must always submit the whole window, whatever region changed.
+    ///
+    /// `UpdateLayeredWindow` redefines the window from the position and size it is
+    /// given, so submitting only the breathing-dot region would shrink the island
+    /// window to that region and the rest of the island would vanish from the screen.
+    #[test]
+    fn a_present_always_submits_the_whole_window() {
+        let window = rect(4199, -12, 4921, 128);
+        let (w, h) = (window.right - window.left, window.bottom - window.top);
+        for dirty in [
+            None,
+            Some((40, 40, 60, 60)),
+            Some((0, 0, 1, 1)),
+            Some((-50, -50, 10, 10)),
+            Some((w + 100, h + 100, 20, 20)),
+        ] {
+            let (dst, size, _src) = present_geometry(&window, dirty);
+            assert_eq!(
+                (dst.x, dst.y),
+                (window.left, window.top),
+                "the window must not move for {dirty:?}"
+            );
+            assert_eq!(
+                (size.cx, size.cy),
+                (w, h),
+                "the window must keep its full size for {dirty:?}"
+            );
+        }
+    }
+
+    /// The source point is the dirty region clamped into the window, so a region that
+    /// reaches outside can never read past the DIB.
+    #[test]
+    fn the_dirty_region_is_clamped_into_the_window() {
+        let window = rect(0, 0, 100, 50);
+        let (_, _, src) = present_geometry(&window, Some((90, 40, 40, 40)));
+        assert_eq!((src.x, src.y), (90, 40));
+        let (_, _, src) = present_geometry(&window, Some((-10, -10, 5, 5)));
+        assert_eq!((src.x, src.y), (0, 0));
+        let (_, _, src) = present_geometry(&window, None);
+        assert_eq!((src.x, src.y), (0, 0));
     }
     /// The band layers disappear once the band has fully retreated.
     #[test]
