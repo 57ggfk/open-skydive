@@ -1,0 +1,12 @@
+[workspace]
+members = ["crates/open-skydive"]
+resolver = "2"
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.100"
+license = "Apache-2.0"
+version = "0.1.0"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
