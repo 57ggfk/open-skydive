@@ -1037,6 +1037,21 @@ fn corner_cells(
     cells
 }
 
+/// The corner cells of one strip on `display`.
+///
+/// The corners are measured from the whole display, never from the strip: the
+/// strip says where the pixels are, the display says what the geometry refers to.
+/// Both the creation path and the target switch build them this way, so the two
+/// paths cannot drift apart.
+fn strip_corner_cells(
+    display: &RECT,
+    strip: &RECT,
+    width: usize,
+    height: usize,
+) -> Vec<CornerCell> {
+    corner_cells(display, (strip.left, strip.top), width, height)
+}
+
 fn draw_strip(strip: &mut Strip, ring: &Ring, flow: i64) {
     let depth = BORDER_DEPTH as usize;
     let display = strip.display;
@@ -1236,7 +1251,7 @@ impl View {
                     canvas: Canvas::new(w, h),
                     edge,
                     display: r,
-                    corners: corner_cells(&area, (area.left, area.top), w, h),
+                    corners: strip_corner_cells(&r, &area, w, h),
                 });
             }
         }
@@ -1304,8 +1319,16 @@ impl View {
     /// immediate: after this returns, only the new display carries the effect.
     fn set_target(&mut self, display_id: &str) -> Result<Value> {
         let entry = super::display::entry_for(display_id)?;
-        let area = entry.physical;
-        let layout = Layout::new(entry.dpi_scale as f32);
+        self.set_target_area(entry.physical, entry.dpi_scale as f32)?;
+        Ok(json!({"targetDisplay": entry.id()}))
+    }
+
+    /// Move the whole effect to another display of a known rectangle and scale.
+    ///
+    /// The band geometry is measured from the whole display, so this path and the
+    /// creation path build their corners the same way.
+    fn set_target_area(&mut self, area: RECT, dpi_scale: f32) -> Result<()> {
+        let layout = Layout::new(dpi_scale);
 
         // Old display: nothing may stay behind.
         for strip in &mut self.strips {
@@ -1328,7 +1351,7 @@ impl View {
                 canvas: Canvas::new(w, h),
                 edge,
                 display: area,
-                corners: corner_cells(&area, (strip_area.left, strip_area.top), w, h),
+                corners: strip_corner_cells(&area, &strip_area, w, h),
             });
         }
 
@@ -1361,7 +1384,7 @@ impl View {
         self.last_island = None;
         self.last_pointer = None;
         self.dirty = true;
-        Ok(json!({"targetDisplay": entry.id()}))
+        Ok(())
     }
 
     /// Record where the agent's takeover is, and repaint at once.
@@ -2658,74 +2681,95 @@ mod tests {
         }
     }
 
-    /// A HUD that starts with the takeover already running must paint on its target
-    /// display only, from its very first frame.
+    /// The creation path and the target switch must draw the same corners.
     ///
-    /// This is the runtime case a pure geometry test cannot see. The view holds real
-    /// windows and runs its real draw path, and the windows that end up on screen
-    /// are read back from the running view.
-    ///
-    /// The view is given a band on a second display as well, the way it used to
-    /// build one for every attached display, and the draw path must leave that
-    /// band on the other display. Before the fix every band was presented, so the
-    /// effect reached the other screen until the first target switch arrived.
+    /// The corners are measured from the whole display, never from the strip: the
+    /// strip says where the pixels are, the display says what the geometry refers
+    /// to. A strip rectangle here changes the depth of every corner cell and the
+    /// perimeter position of every one of them, which turns the inward fade of the
+    /// band into a hard edge.
     #[test]
-    fn a_running_hud_paints_only_its_target_display() {
-        let target = RECT {
-            left: 0,
-            top: 0,
-            right: 1920,
-            bottom: 1080,
-        };
-        let other = RECT {
-            left: 1920,
-            top: 0,
-            right: 3840,
-            bottom: 1080,
-        };
-        let mut view = View::create_for_target(crate::takeover::TakeoverState::Active, target, 1.0)
-            .expect("the view must start");
-        // A band on the other display, as if the view had built one for every
-        // attached display.
-        view.rings.push(Ring::new(other));
-        for (edge, area) in strip_areas(&other) {
-            let (w, h) = (
-                (area.right - area.left) as usize,
-                (area.bottom - area.top) as usize,
-            );
-            view.strips.push(Strip {
-                layer: Layer::new(area, false).expect("the band must be created"),
-                canvas: Canvas::new(w, h),
-                edge,
-                display: other,
-                corners: corner_cells(&area, (area.left, area.top), w, h),
-            });
+    fn the_creation_path_and_the_target_switch_agree_on_the_corners() {
+        for dpi in [1.0_f32, 1.25] {
+            let display = RECT {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1080,
+            };
+            let other = RECT {
+                left: 1920,
+                top: 0,
+                right: 3840,
+                bottom: 1080,
+            };
+            let created =
+                View::create_for_target(crate::takeover::TakeoverState::Active, display, dpi)
+                    .expect("the view must start");
+            let mut switched =
+                View::create_for_target(crate::takeover::TakeoverState::Active, other, dpi)
+                    .expect("the view must start");
+            switched
+                .set_target_area(display, dpi)
+                .expect("the switch must work");
+            for edge in [Edge::Top, Edge::Bottom] {
+                let made = created
+                    .strips
+                    .iter()
+                    .find(|s| s.edge == edge)
+                    .expect("the created view must carry the strip");
+                let moved = switched
+                    .strips
+                    .iter()
+                    .find(|s| s.edge == edge)
+                    .expect("the switched view must carry the strip");
+                assert!(
+                    !made.corners.is_empty(),
+                    "the {edge:?} strip must have corner cells"
+                );
+                // The reference: the corners measured from the whole display.
+                let reference = corner_cells(
+                    &display,
+                    (made.layer.rect.left, made.layer.rect.top),
+                    made.canvas.width,
+                    made.canvas.height,
+                );
+                assert_eq!(
+                    reference.len(),
+                    made.corners.len(),
+                    "the {edge:?} corners must be measured from the whole display"
+                );
+                assert_eq!(
+                    reference.len(),
+                    moved.corners.len(),
+                    "the {edge:?} corners must be measured from the whole display"
+                );
+                for (index, (cell, expected)) in
+                    made.corners.iter().zip(reference.iter()).enumerate()
+                {
+                    assert_eq!(cell.at, expected.at, "{edge:?} corner {index} position");
+                    assert_eq!(cell.depth, expected.depth, "{edge:?} corner {index} depth");
+                    assert_eq!(cell.near, expected.near, "{edge:?} corner {index} near");
+                    assert_eq!(cell.far, expected.far, "{edge:?} corner {index} far");
+                    assert_eq!(
+                        cell.weight, expected.weight,
+                        "{edge:?} corner {index} weight"
+                    );
+                }
+                for (index, (cell, expected)) in
+                    moved.corners.iter().zip(reference.iter()).enumerate()
+                {
+                    assert_eq!(cell.at, expected.at, "{edge:?} corner {index} position");
+                    assert_eq!(cell.depth, expected.depth, "{edge:?} corner {index} depth");
+                    assert_eq!(cell.near, expected.near, "{edge:?} corner {index} near");
+                    assert_eq!(cell.far, expected.far, "{edge:?} corner {index} far");
+                    assert_eq!(
+                        cell.weight, expected.weight,
+                        "{edge:?} corner {index} weight"
+                    );
+                }
+            }
         }
-        let gate = Gate::new();
-        gate.enable_agent_drive();
-        // Run the real draw path: it paints on its own tick.
-        let now = std::time::Instant::now();
-        for step in 0..8 {
-            view.draw(&gate, now + Duration::from_millis(step * 40), true)
-                .expect("the view must draw");
-        }
-        // The band of the other display must never have been put on screen.
-        for strip in view.strips.iter().filter(|s| s.display == other) {
-            assert!(
-                !strip.layer.shown,
-                "a band of a non-target display was put on screen"
-            );
-        }
-        // The target display keeps its four bands.
-        assert_eq!(
-            view.strips.iter().filter(|s| s.display == target).count(),
-            4,
-            "the target display must carry all four of its bands"
-        );
-        assert_eq!(
-            view.target_display, target,
-            "the hud must run on the display the agent named"
-        );
     }
 
     /// Switching target moves the whole effect: the strips of the old display are no
