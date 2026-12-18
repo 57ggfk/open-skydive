@@ -22,7 +22,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
 
 /// Injected events are tagged so the low-level watcher can tell them from hardware.
-const INJECT_TAG: usize = 0x534B_5944;
+pub(crate) const INJECT_TAG: usize = 0x534B_5944;
 /// Bound on a single typed string, so one action can never monopolize the input queue.
 const MAX_TEXT_UNITS: usize = 4_096;
 /// Bound on a single key chord list.

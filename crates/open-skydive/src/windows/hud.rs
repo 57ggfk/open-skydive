@@ -128,6 +128,80 @@ fn unavailable(message: impl Into<String>) -> SkydiveError {
     SkydiveError::new(ErrorCode::PathUnavailable, message)
 }
 
+/// What one island button press does to the session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ControlEffect {
+    None,
+    Pause,
+    Resume,
+    Terminate,
+}
+
+/// Classify a click from the extra info carried by its message.
+///
+/// This is the watcher's criterion applied to the island: the injected bit of the
+/// message extra info, or the injector's own tag. `LLMHF_INJECTED` and the watcher's
+/// `MSLLHF_INJECTED` are the same bit, so both paths read one event the same way.
+fn click_is_injected(extra_info: usize) -> bool {
+    extra_info & LLMHF_INJECTED as usize != 0 || super::inject::is_injected_tag(extra_info)
+}
+
+/// The screen point of a click the island received in window-local coordinates.
+///
+/// The low-level hook reports physical screen coordinates, so the island must compare
+/// in the same space: the window origin plus the local point. Comparing a local point
+/// against the hook's screen point would never match, and an untagged injected click
+/// would slip through to the button.
+fn island_screen_point(origin: (i32, i32), local: (i32, i32)) -> (i32, i32) {
+    (origin.0 + local.0, origin.1 + local.1)
+}
+
+/// How long the hook's verdict on a click stays usable for that click.
+///
+/// The hook sees the event before the island window procedure does, and the island
+/// pumps its queue every tick, so the verdict is consumed within a few milliseconds.
+/// The window is wide enough for that and narrow enough that a later human click is
+/// never judged by an older injected event.
+const HOOK_VERDICT_WINDOW_MS: u64 = 250;
+
+/// Classify one island click, using the hook's verdict on that same event.
+///
+/// The window procedure cannot see the hook's injected flag: for an untagged injected
+/// event `GetMessageExtraInfo` reports zero. So the island takes the hook's verdict
+/// for the same point at the same moment, and falls back to the message's own extra
+/// info when there is none.
+fn island_click_injected(
+    extra_info: usize,
+    point: (i32, i32),
+    now_mono_ms: u64,
+    hook: Option<super::watcher::LeftEvent>,
+) -> bool {
+    if let Some(event) = hook
+        && (event.x, event.y) == point
+        && now_mono_ms.saturating_sub(event.at_mono_ms) <= HOOK_VERDICT_WINDOW_MS
+    {
+        return event.injected;
+    }
+    click_is_injected(extra_info)
+}
+
+/// Decide what a click on an island button does.
+///
+/// An injected click never acts: the agent drives the pointer itself, so a click it
+/// injects into the pause or stop button would otherwise pause or terminate its own
+/// session. A human click acts exactly as before.
+fn control_effect(action: Option<&str>, injected: bool, state: &str) -> ControlEffect {
+    if injected {
+        return ControlEffect::None;
+    }
+    match action {
+        Some("pause") if state == "PAUSED" => ControlEffect::Resume,
+        Some("pause") => ControlEffect::Pause,
+        Some("terminate") => ControlEffect::Terminate,
+        _ => ControlEffect::None,
+    }
+}
+
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     // Only the island is tagged. Border, shadow and pointer windows never intercept input.
     if unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } != 1 {
@@ -156,22 +230,42 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
     if msg == WM_LBUTTONUP {
         let x = (l.0 as u16) as i16 as i32;
         let y = ((l.0 >> 16) as u16) as i16 as i32;
-        let action = UI_HIT.with(|slot| {
+        let target = UI_HIT.with(|slot| {
+            slot.borrow().as_ref().map(|hit| {
+                (
+                    control_at(&hit.layout, &hit.transform, x, y),
+                    island_screen_point(hit.origin, (x, y)),
+                )
+            })
+        });
+        let Some((action, screen)) = target else {
+            return LRESULT(0);
+        };
+        // SAFETY: reading the extra info of the message this procedure is handling.
+        let extra_info = unsafe { GetMessageExtraInfo() }.0 as usize;
+        let injected = island_click_injected(
+            extra_info,
+            screen,
+            super::mono_ms(),
+            super::watcher::last_left_event(),
+        );
+        let effect = UI_GATE.with(|slot| {
             slot.borrow()
                 .as_ref()
-                .and_then(|hit| control_at(&hit.layout, &hit.transform, x, y))
+                .map(|gate| control_effect(action, injected, &gate.status().state))
         });
-        if let Some(action) = action {
+        if let Some(effect) = effect {
             UI_GATE.with(|slot| {
                 if let Some(gate) = slot.borrow().as_ref() {
-                    if action == "pause" {
-                        if gate.status().state == "PAUSED" {
+                    match effect {
+                        ControlEffect::Pause => gate.pause_at("hud_pause", super::mono_ms()),
+                        ControlEffect::Resume => {
                             let _ = gate.resume();
-                        } else {
-                            gate.pause_at("hud_pause", super::mono_ms());
                         }
-                    } else {
-                        gate.terminate_at("hud_terminate", super::mono_ms());
+                        ControlEffect::Terminate => {
+                            gate.terminate_at("hud_terminate", super::mono_ms());
+                        }
+                        ControlEffect::None => return,
                     }
                     super::inject::release_held_from_hook();
                 }
@@ -405,6 +499,72 @@ fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
         right,
         bottom,
     }
+}
+
+/// The four band strips of one display, as `[top, bottom, left, right]`.
+///
+/// Pure, so the multi-display tests can check the geometry of a second screen
+/// without attaching one. Each strip is clamped to its own display, so a display
+/// narrower or shorter than the band depth still gets a valid rectangle.
+fn strip_areas(display: &RECT) -> [(Edge, RECT); 4] {
+    let depth = BORDER_DEPTH;
+    let side_top = display.top + depth.min((display.bottom - display.top).max(0));
+    let side_bottom = display.bottom - depth.min((display.bottom - display.top).max(0));
+    [
+        (
+            Edge::Top,
+            rect(
+                display.left,
+                display.top,
+                display.right,
+                display.top + depth.min((display.bottom - display.top).max(0)),
+            ),
+        ),
+        (
+            Edge::Bottom,
+            rect(
+                display.left,
+                display.bottom - depth.min((display.bottom - display.top).max(0)),
+                display.right,
+                display.bottom,
+            ),
+        ),
+        (
+            Edge::Left,
+            rect(
+                display.left,
+                side_top,
+                display.left + depth.min((display.right - display.left).max(0)),
+                side_bottom,
+            ),
+        ),
+        (
+            Edge::Right,
+            rect(
+                display.right - depth.min((display.right - display.left).max(0)),
+                side_top,
+                display.right,
+                side_bottom,
+            ),
+        ),
+    ]
+}
+
+/// Where the island window sits on the display it is placed on.
+///
+/// Pure, so the placement can be checked for any display rectangle and any DPI
+/// scale. The island is centred horizontally and sits below the band on its own
+/// display, whatever that display's origin on the virtual desktop is.
+fn island_rect(display: &RECT, layout: &Layout) -> RECT {
+    let margin = (ISLAND_MARGIN * layout.scale).round() as i32;
+    let pill_x = display.left + ((display.right - display.left) - layout.pill.w) / 2;
+    let pill_y = display.top + (24.0 * layout.scale).round() as i32;
+    rect(
+        pill_x - margin,
+        pill_y - margin,
+        pill_x - margin + layout.window.w,
+        pill_y - margin + layout.window.h,
+    )
 }
 
 fn premultiply(color: Rgb, alpha: u8) -> [u8; 4] {
@@ -907,27 +1067,12 @@ impl View {
         super::display::set_per_monitor_v2()?;
         let displays = super::display::enumerate()?;
         let primary = displays.iter().find(|d| d.primary).unwrap_or(&displays[0]);
-        let depth = BORDER_DEPTH;
         let mut strips = Vec::new();
         let mut rings = Vec::new();
         for display in &displays {
             let r = display.physical;
             rings.push(Ring::new(r));
-            for (edge, area) in [
-                (Edge::Top, rect(r.left, r.top, r.right, r.top + depth)),
-                (
-                    Edge::Bottom,
-                    rect(r.left, r.bottom - depth, r.right, r.bottom),
-                ),
-                (
-                    Edge::Left,
-                    rect(r.left, r.top + depth, r.left + depth, r.bottom - depth),
-                ),
-                (
-                    Edge::Right,
-                    rect(r.right - depth, r.top + depth, r.right, r.bottom - depth),
-                ),
-            ] {
+            for (edge, area) in strip_areas(&r) {
                 let (w, h) = (
                     (area.right - area.left) as usize,
                     (area.bottom - area.top) as usize,
@@ -942,17 +1087,9 @@ impl View {
             }
         }
         let layout = Layout::new(primary.dpi_scale as f32);
-        let margin = (ISLAND_MARGIN * layout.scale).round() as i32;
-        let pill_x = primary.physical.left + (primary.physical_width() as i32 - layout.pill.w) / 2;
-        let pill_y = primary.physical.top + (24.0 * layout.scale).round() as i32;
-        let island_rect = rect(
-            pill_x - margin,
-            pill_y - margin,
-            pill_x - margin + layout.window.w,
-            pill_y - margin + layout.window.h,
-        );
-        let shadow = Layer::new(island_rect, false)?;
-        let island = Layer::new(island_rect, true)?;
+        let island_area = island_rect(&primary.physical, &layout);
+        let shadow = Layer::new(island_area, false)?;
+        let island = Layer::new(island_area, true)?;
         let pointer = Layer::new(rect(0, 0, POINTER_SIZE as i32, POINTER_SIZE as i32), false)?;
         // Stack order, bottom to top: band, shadow, island, pointer. Each raise puts
         // the layer at the top of the topmost band, so calling them in this order
@@ -1786,6 +1923,7 @@ fn run(gate: Gate, rx: Receiver<Command>, ready: Sender<Result<()>>) {
 mod tests {
     use super::*;
     use crate::visual::steady;
+    use crate::windows::watcher::LeftEvent;
 
     fn probe_layout() -> Layout {
         Layout::new(1.0)
@@ -1826,6 +1964,57 @@ mod tests {
         canvas
     }
 
+    /// Every painted button pixel hits, and the first pixel past the painted edge
+    /// misses. Shared by the single-scale and the DPI-sweep tests.
+    fn assert_painted_buttons_hit(layout: &Layout, transform: &Transform, canvas: &Canvas) {
+        for (circle, action) in [(layout.pause, "pause"), (layout.stop, "terminate")] {
+            let (cx, cy) = transform.apply(layout, circle.cx, circle.cy);
+            let row = cy.round() as usize;
+            // Scan a window two pixels wider than the button: the state word and the
+            // status dot use the same accent colour, and the neighbouring button sits
+            // only eight pixels away, so a wider window would count them as this one.
+            let reach = (circle.r * transform.scale).ceil() as usize + 2;
+            let lo = (cx.round() as usize).saturating_sub(reach);
+            let hi = ((cx.round() as usize) + reach).min(canvas.width - 1);
+            let background = canvas.pixel(lo, row);
+            let mut first = None;
+            let mut last = None;
+            for x in lo..=hi {
+                if differs_from(background, canvas.pixel(x, row)) {
+                    first.get_or_insert(x);
+                    last = Some(x);
+                }
+            }
+            let (first, last) = (first.expect("button must be painted"), last.unwrap());
+            let diameter = (last - first + 1) as f32;
+            assert!(
+                (diameter - 2.0 * circle.r * transform.scale).abs() <= 3.0,
+                "painted {action} diameter {diameter} does not match the layout at scale {}",
+                layout.scale
+            );
+            for x in first..=last {
+                assert_eq!(
+                    control_at(layout, transform, x as i32, row as i32),
+                    Some(action),
+                    "{action}: painted pixel {x} must hit at scale {}",
+                    layout.scale
+                );
+            }
+            for x in [first.saturating_sub(3), last + 3] {
+                assert_eq!(
+                    control_at(layout, transform, x as i32, row as i32),
+                    None,
+                    "{action}: pixel {x} is past the painted edge and must miss at scale {}",
+                    layout.scale
+                );
+            }
+            assert_eq!(
+                control_at(layout, transform, cx.round() as i32, cy.round() as i32),
+                Some(action)
+            );
+        }
+    }
+
     /// The painted button edge and the hit area must be the same pixels: every
     /// painted button pixel hits, the first pixel past the painted edge misses.
     #[test]
@@ -1847,48 +2036,136 @@ mod tests {
             },
         ] {
             let canvas = painted_island(&layout, &transform, Mode::Active);
-            for (circle, action) in [(layout.pause, "pause"), (layout.stop, "terminate")] {
-                let (cx, cy) = transform.apply(&layout, circle.cx, circle.cy);
-                let row = cy.round() as usize;
-                // Scan a window two pixels wider than the button: the state word and the
-                // status dot use the same accent colour, and the neighbouring button sits
-                // only eight pixels away, so a wider window would count them as this one.
-                let reach = (circle.r * transform.scale).ceil() as usize + 2;
-                let lo = (cx.round() as usize).saturating_sub(reach);
-                let hi = ((cx.round() as usize) + reach).min(canvas.width - 1);
-                let background = canvas.pixel(lo, row);
-                let mut first = None;
-                let mut last = None;
-                for x in lo..=hi {
-                    if differs_from(background, canvas.pixel(x, row)) {
-                        first.get_or_insert(x);
-                        last = Some(x);
-                    }
-                }
-                let (first, last) = (first.expect("button must be painted"), last.unwrap());
-                let diameter = (last - first + 1) as f32;
+            assert_painted_buttons_hit(&layout, &transform, &canvas);
+        }
+    }
+
+    /// Scale invariance: the painted pixels and the hit pixels stay the same pixels
+    /// at every display scale, in every pose. This is what keeps the stop button
+    /// clickable on a 125% or 150% display, where the island is drawn larger.
+    #[test]
+    fn painted_buttons_and_hit_areas_are_the_same_pixels_at_every_dpi_scale() {
+        for scale in [1.0_f32, 1.25, 1.5, 1.75, 2.0] {
+            let layout = Layout::new(scale);
+            for transform in [
+                Transform::identity(),
+                Transform {
+                    scale: 0.96,
+                    dy: -12.0,
+                },
+                Transform {
+                    scale: 1.03,
+                    dy: 4.0,
+                },
+                Transform {
+                    scale: 0.94,
+                    dy: -16.0,
+                },
+            ] {
+                let canvas = painted_island(&layout, &transform, Mode::Active);
+                assert_painted_buttons_hit(&layout, &transform, &canvas);
+            }
+        }
+    }
+
+    /// Every display gets its own four band strips, and no strip leaves its own
+    /// display or reaches into a neighbouring one. A second display left of or above
+    /// the primary has a negative origin, which is where an origin mistake shows.
+    #[test]
+    fn every_display_gets_its_own_band_strips() {
+        let displays = [
+            rect(0, 0, 1920, 1080),
+            rect(-1920, 0, 0, 1080),
+            rect(1920, -1080, 3840, 0),
+        ];
+        for display in displays {
+            let areas = strip_areas(&display);
+            for (edge, area) in areas {
                 assert!(
-                    (diameter - 2.0 * circle.r * transform.scale).abs() <= 3.0,
-                    "painted {action} diameter {diameter} does not match the layout"
+                    area.left >= display.left
+                        && area.top >= display.top
+                        && area.right <= display.right
+                        && area.bottom <= display.bottom,
+                    "{edge:?} leaves its own display {display:?}"
                 );
-                for x in first..=last {
-                    assert_eq!(
-                        control_at(&layout, &transform, x as i32, row as i32),
-                        Some(action),
-                        "{action}: painted pixel {x} must hit"
-                    );
-                }
-                for x in [first.saturating_sub(3), last + 3] {
-                    assert_eq!(
-                        control_at(&layout, &transform, x as i32, row as i32),
-                        None,
-                        "{action}: pixel {x} is past the painted edge and must miss"
-                    );
-                }
+                assert!(area.right > area.left && area.bottom > area.top);
+            }
+            let [(_, top), (_, bottom), (_, left), (_, right)] = areas;
+            assert_eq!((top.left, top.top), (display.left, display.top));
+            assert_eq!(
+                (bottom.right, bottom.bottom),
+                (display.right, display.bottom)
+            );
+            assert_eq!((left.left, right.right), (display.left, display.right));
+            assert_eq!(
+                left.top, top.bottom,
+                "the side strips start under the top strip"
+            );
+            assert_eq!(
+                right.bottom, bottom.top,
+                "the side strips end above the bottom strip"
+            );
+        }
+    }
+
+    /// The island is placed on its own display at that display's DPI scale, and the
+    /// screen point the probe reports for a button is exactly the point the window
+    /// procedure hit-tests. This is the multi-monitor guarantee: the hit test works
+    /// from the island window's own origin, wherever that window sits on the virtual
+    /// desktop.
+    #[test]
+    fn island_placement_and_hit_test_agree_on_every_display_and_scale() {
+        for display in [
+            rect(0, 0, 1920, 1080),
+            rect(-1920, 0, 0, 1080),
+            rect(1920, -1080, 3840, 0),
+            rect(0, 0, 3840, 2160),
+        ] {
+            for scale in [1.0_f32, 1.25, 1.5, 1.75, 2.0] {
+                let layout = Layout::new(scale);
+                let island = island_rect(&display, &layout);
+                let origin = (island.left, island.top);
+                // The window carries a transparent margin for the shadow and for
+                // transitions, so the window itself may hang over the display edge;
+                // the painted pill may not.
+                let pill_left = origin.0 + layout.pill.x;
+                let pill_top = origin.1 + layout.pill.y;
+                assert!(
+                    pill_left >= display.left
+                        && pill_top >= display.top
+                        && pill_left + layout.pill.w <= display.right
+                        && pill_top + layout.pill.h <= display.bottom,
+                    "the painted pill leaves its display at scale {scale}: {island:?} vs {display:?}"
+                );
                 assert_eq!(
-                    control_at(&layout, &transform, cx.round() as i32, cy.round() as i32),
-                    Some(action)
+                    (island.right - island.left, island.bottom - island.top),
+                    (layout.window.w, layout.window.h),
+                    "the island window must be exactly the layout window"
                 );
+                let transform = Transform::identity();
+                for (circle, action) in [(layout.pause, "pause"), (layout.stop, "terminate")] {
+                    let (x, y) = transform.apply(&layout, circle.cx, circle.cy);
+                    // The screen point the diagnostics report for this button.
+                    let screen = (origin.0 + x.round() as i32, origin.1 + y.round() as i32);
+                    assert!(
+                        screen.0 >= display.left
+                            && screen.0 < display.right
+                            && screen.1 >= display.top
+                            && screen.1 < display.bottom,
+                        "{action} at {screen:?} is off its display {display:?}"
+                    );
+                    // What the window procedure does with a click at that screen point.
+                    let local = (screen.0 - origin.0, screen.1 - origin.1);
+                    assert_eq!(
+                        control_at(&layout, &transform, local.0, local.1),
+                        Some(action),
+                        "{action} must hit at scale {scale} on {display:?}"
+                    );
+                    assert!(
+                        pill_contains(&layout, &transform, local.0, local.1),
+                        "the pill must keep the click at scale {scale} on {display:?}"
+                    );
+                }
             }
         }
     }
@@ -1956,5 +2233,185 @@ mod tests {
     fn a_fully_retreated_band_draws_nothing() {
         let profile = strip_profile(1.0, 0.0, 0.0);
         assert!(profile.iter().all(|v| *v == 0));
+    }
+
+    /// An injected click must never act on an island button.
+    ///
+    /// The agent drives the pointer itself, so a click it injects into the pause or
+    /// stop button would otherwise pause or terminate its own session. The
+    /// classification is the watcher's: the injected flag of the message extra info,
+    /// or the injector's own tag.
+    #[test]
+    fn an_injected_click_never_acts_on_an_island_button() {
+        for state in ["DRY_RUN", "ACTIVE", "PAUSED", "TERMINATED"] {
+            for action in [Some("pause"), Some("terminate"), None] {
+                assert_eq!(
+                    control_effect(action, true, state),
+                    ControlEffect::None,
+                    "an injected {action:?} click in {state} must do nothing"
+                );
+            }
+        }
+    }
+
+    /// A human click still reaches every button.
+    #[test]
+    fn a_human_click_still_acts_on_an_island_button() {
+        assert_eq!(
+            control_effect(Some("pause"), false, "ACTIVE"),
+            ControlEffect::Pause
+        );
+        assert_eq!(
+            control_effect(Some("pause"), false, "DRY_RUN"),
+            ControlEffect::Pause
+        );
+        assert_eq!(
+            control_effect(Some("pause"), false, "PAUSED"),
+            ControlEffect::Resume
+        );
+        assert_eq!(
+            control_effect(Some("terminate"), false, "ACTIVE"),
+            ControlEffect::Terminate
+        );
+        assert_eq!(
+            control_effect(Some("terminate"), false, "PAUSED"),
+            ControlEffect::Terminate
+        );
+        assert_eq!(control_effect(None, false, "ACTIVE"), ControlEffect::None);
+    }
+
+    /// A click the low-level hook classified as injected must never act on an island
+    /// button, even when the message carries no tag and no injected bit.
+    ///
+    /// The window procedure cannot see the hook's injected flag: for an untagged
+    /// SendInput event `GetMessageExtraInfo` reports zero. The island therefore reads
+    /// the hook's own verdict, which is what makes both paths classify one event the
+    /// same way.
+    #[test]
+    fn a_hook_classified_injected_click_never_acts_on_an_island_button() {
+        let hook = LeftEvent {
+            injected: true,
+            x: 1182,
+            y: 42,
+            at_mono_ms: 1_000,
+        };
+        for state in ["DRY_RUN", "ACTIVE", "PAUSED", "TERMINATED"] {
+            for action in [Some("pause"), Some("terminate")] {
+                let injected = island_click_injected(0, (1182, 42), 1_020, Some(hook));
+                assert!(
+                    injected,
+                    "an untagged injected click must be classified injected"
+                );
+                assert_eq!(
+                    control_effect(action, injected, state),
+                    ControlEffect::None,
+                    "a hook-classified injected {action:?} click in {state} must do nothing"
+                );
+            }
+        }
+    }
+
+    /// The hook's verdict is used only for the event it belongs to.
+    #[test]
+    fn the_hook_verdict_applies_only_to_its_own_event() {
+        let human = LeftEvent {
+            injected: false,
+            x: 1182,
+            y: 42,
+            at_mono_ms: 1_000,
+        };
+        assert!(
+            !island_click_injected(0, (1182, 42), 1_020, Some(human)),
+            "a human event must stay human"
+        );
+        let injected = LeftEvent {
+            injected: true,
+            x: 1182,
+            y: 42,
+            at_mono_ms: 1_000,
+        };
+        assert!(
+            !island_click_injected(0, (1183, 42), 1_020, Some(injected)),
+            "a different point is a different event"
+        );
+        assert!(
+            !island_click_injected(
+                0,
+                (1182, 42),
+                1_000 + HOOK_VERDICT_WINDOW_MS + 1,
+                Some(injected)
+            ),
+            "a stale verdict must not classify a later click"
+        );
+        assert!(
+            !island_click_injected(0, (1182, 42), 1_020, None),
+            "without a verdict the click is classified by its own extra info"
+        );
+        assert!(
+            island_click_injected(crate::windows::inject::INJECT_TAG, (1182, 42), 1_020, None),
+            "the product's own tag must classify the click even without a verdict"
+        );
+    }
+
+    /// The point the island compares against the hook is the screen point, never the
+    /// window-local one. The hook reports physical screen coordinates; a local point
+    /// would never match and an untagged injected click would act on the button.
+    #[test]
+    fn the_island_compares_the_hook_verdict_in_screen_coordinates() {
+        let display = rect(0, 0, 1920, 1080);
+        let layout = Layout::new(1.0);
+        let island = island_rect(&display, &layout);
+        let origin = (island.left, island.top);
+        let transform = Transform::identity();
+        for (circle, action) in [(layout.pause, "pause"), (layout.stop, "terminate")] {
+            let (x, y) = transform.apply(&layout, circle.cx, circle.cy);
+            let local = (x.round() as i32, y.round() as i32);
+            assert_eq!(
+                control_at(&layout, &transform, local.0, local.1),
+                Some(action)
+            );
+            let screen = island_screen_point(origin, local);
+            let hook = LeftEvent {
+                injected: true,
+                x: screen.0,
+                y: screen.1,
+                at_mono_ms: 1_000,
+            };
+            assert!(
+                island_click_injected(0, screen, 1_030, Some(hook)),
+                "an untagged injected click on {action} must be classified injected"
+            );
+            // The local point must not be what gets compared: it would not match.
+            assert_ne!(
+                local, screen,
+                "the button must not sit at the window origin"
+            );
+            assert!(
+                !island_click_injected(0, local, 1_030, Some(hook)),
+                "comparing the local point would miss the injected click"
+            );
+        }
+    }
+
+    /// The island classifies injection exactly the way the low-level watcher does.
+    #[test]
+    fn injection_is_classified_the_way_the_watcher_classifies_it() {
+        assert!(
+            !click_is_injected(0),
+            "hardware input carries no extra info"
+        );
+        assert!(click_is_injected(LLMHF_INJECTED as usize));
+        assert!(click_is_injected(crate::windows::inject::INJECT_TAG));
+        assert!(island_click_injected(
+            crate::windows::inject::INJECT_TAG,
+            (1182, 42),
+            1_020,
+            None
+        ));
+        assert!(!click_is_injected(0x1234_5678));
+        assert!(
+            !click_is_injected(2),
+            "the lower-integrity bit alone is not part of the watcher's criterion"
+        );
     }
 }

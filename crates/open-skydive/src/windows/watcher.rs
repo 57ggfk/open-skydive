@@ -63,6 +63,46 @@ static TRAY_PANEL_LEFT: AtomicI32 = AtomicI32::new(0);
 static TRAY_PANEL_TOP: AtomicI32 = AtomicI32::new(0);
 static TRAY_PANEL_RIGHT: AtomicI32 = AtomicI32::new(0);
 static TRAY_PANEL_BOTTOM: AtomicI32 = AtomicI32::new(0);
+/// The low-level hook's verdict on one left-button event, shared with the island.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LeftEvent {
+    pub(crate) injected: bool,
+    pub(crate) x: i32,
+    pub(crate) y: i32,
+    pub(crate) at_mono_ms: u64,
+}
+
+static LAST_LEFT: AtomicPtr<LeftEvent> = AtomicPtr::new(std::ptr::null_mut());
+
+/// Record the hook's verdict on the left-button event it just saw.
+///
+/// The island window cannot see this flag: for an untagged injected event
+/// `GetMessageExtraInfo` reports zero, so the island reads the hook's own verdict
+/// instead. One event is therefore classified the same way by both paths.
+pub(crate) fn note_left_event(injected: bool, x: i32, y: i32, now_mono_ms: u64) {
+    let event = Box::into_raw(Box::new(LeftEvent {
+        injected,
+        x,
+        y,
+        at_mono_ms: now_mono_ms,
+    }));
+    let previous = LAST_LEFT.swap(event, Ordering::AcqRel);
+    if !previous.is_null() {
+        // SAFETY: the slot only ever holds a pointer produced by Box::into_raw here.
+        drop(unsafe { Box::from_raw(previous) });
+    }
+}
+
+/// The hook's verdict on the most recent left-button event, if there was one.
+pub(crate) fn last_left_event() -> Option<LeftEvent> {
+    let event = LAST_LEFT.load(Ordering::Acquire);
+    if event.is_null() {
+        return None;
+    }
+    // SAFETY: the pointer is either null or a live Box produced by note_left_event.
+    Some(unsafe { *event })
+}
+
 /// Monotonic deadline of the armed panel; 0 means "no panel armed".
 static TRAY_PANEL_DEADLINE_MS: AtomicU64 = AtomicU64::new(0);
 /// Whether a physical press already landed inside the armed panel.
@@ -877,6 +917,12 @@ unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) 
             info.pt.x,
             info.pt.y,
         );
+        if matches!(
+            event,
+            GestureEvent::Press { .. } | GestureEvent::Release { .. }
+        ) {
+            note_left_event(injected, info.pt.x, info.pt.y, super::mono_ms());
+        }
         handle(injected, event, stop.then_some("tray_stop"));
     }
     // SAFETY: chaining to the next hook in the chain.
