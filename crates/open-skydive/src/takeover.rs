@@ -271,6 +271,39 @@ mod mode_tests {
             );
         }
     }
+
+    /// A finished takeover stays finished when a later session is opened.
+    ///
+    /// The takeover outlives any single session, so a new session must not revive an
+    /// effect the agent already ended. Only another explicit start may bring it back.
+    #[test]
+    fn an_ended_takeover_is_not_revived_by_a_new_session() {
+        for session in ["ACTIVE", "PAUSED", "DRY_RUN"] {
+            assert_eq!(
+                takeover_mode(TakeoverState::Ended, session, false),
+                Mode::Hidden,
+                "a finished takeover must stay hidden in a {session} session"
+            );
+        }
+    }
+
+    /// A paused takeover stays paused when the next session is opened.
+    #[test]
+    fn a_paused_takeover_stays_paused_in_a_new_session() {
+        assert_eq!(
+            takeover_mode(TakeoverState::Paused, "ACTIVE", false),
+            Mode::Paused
+        );
+    }
+
+    /// A running takeover keeps its effect across a session boundary.
+    #[test]
+    fn a_running_takeover_stays_visible_in_a_new_session() {
+        assert_eq!(
+            takeover_mode(TakeoverState::Active, "ACTIVE", false),
+            Mode::Active
+        );
+    }
 }
 #[cfg(test)]
 mod tests {

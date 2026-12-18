@@ -63,6 +63,14 @@ impl WindowsPlatform {
     /// native capability is confirmed missing, and still fails closed later when a
     /// component that could not be probed is actually needed; it never fakes success.
     pub fn new(gate: Gate) -> Result<Self> {
+        Self::new_with_takeover(gate, crate::takeover::TakeoverState::Idle)
+    }
+
+    /// Build the platform with the agent's takeover state already known.
+    ///
+    /// The HUD draws the takeover state, so it must know it before its first frame:
+    /// a platform created after the agent ended a takeover must not show an effect.
+    pub fn new_with_takeover(gate: Gate, takeover: crate::takeover::TakeoverState) -> Result<Self> {
         display::set_per_monitor_v2()?;
         // Capture, snapshots and injection cache thread-local state, so this platform
         // must be created and driven on one owner thread.
@@ -71,7 +79,7 @@ impl WindowsPlatform {
         let _ = states;
         let watcher = InputWatcher::start(gate.clone())?;
         let overlay = WindowsOverlay::create(gate.clone())?;
-        let hud = hud::RuntimeHud::create(gate.clone())?;
+        let hud = hud::RuntimeHud::create_with_takeover(gate.clone(), takeover)?;
         Ok(Self {
             frames: FrameService::default(),
             gate: gate.clone(),

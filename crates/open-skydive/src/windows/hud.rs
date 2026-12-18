@@ -80,11 +80,23 @@ pub struct RuntimeHud {
 }
 impl RuntimeHud {
     pub fn create(gate: Gate) -> Result<Self> {
+        Self::create_with_takeover(gate, crate::takeover::TakeoverState::Idle)
+    }
+
+    /// Create the HUD with the agent's takeover state already known.
+    ///
+    /// A HUD that starts without the takeover state draws the session's own state,
+    /// which would revive an effect the agent already ended. The state therefore has
+    /// to be known before the first frame is drawn, not pushed afterwards.
+    pub fn create_with_takeover(
+        gate: Gate,
+        takeover: crate::takeover::TakeoverState,
+    ) -> Result<Self> {
         let (tx, rx) = mpsc::channel();
         let (ready_tx, ready_rx) = mpsc::channel();
         let thread = std::thread::Builder::new()
             .name("skydive-runtime-hud".into())
-            .spawn(move || run(gate, rx, ready_tx))
+            .spawn(move || run(gate, rx, ready_tx, takeover))
             .map_err(|e| unavailable(e.to_string()))?;
         match ready_rx.recv_timeout(Duration::from_secs(5)) {
             Ok(Ok(())) => Ok(Self {
@@ -1182,7 +1194,7 @@ struct View {
 }
 
 impl View {
-    fn create() -> Result<Self> {
+    fn create(takeover: crate::takeover::TakeoverState) -> Result<Self> {
         super::display::set_per_monitor_v2()?;
         let displays = super::display::enumerate()?;
         let primary = displays.iter().find(|d| d.primary).unwrap_or(&displays[0]);
@@ -1234,7 +1246,7 @@ impl View {
             pointer,
             pointer_canvas: Canvas::new(POINTER_SIZE, POINTER_SIZE),
             target_display: primary.physical,
-            takeover: crate::takeover::TakeoverState::Idle,
+            takeover,
             layout,
             text: TextRenderer::new(),
             state: HudState::default(),
@@ -2097,9 +2109,14 @@ fn paint_pointer(
     );
 }
 
-fn run(gate: Gate, rx: Receiver<Command>, ready: Sender<Result<()>>) {
+fn run(
+    gate: Gate,
+    rx: Receiver<Command>,
+    ready: Sender<Result<()>>,
+    takeover: crate::takeover::TakeoverState,
+) {
     UI_GATE.with(|slot| *slot.borrow_mut() = Some(gate.clone()));
-    let mut view = match View::create() {
+    let mut view = match View::create(takeover) {
         Ok(view) => view,
         Err(e) => {
             let _ = ready.send(Err(e));

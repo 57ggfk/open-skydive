@@ -1025,7 +1025,8 @@ interface Classification {
 
 - agent 用 `takeover_control(action=start/pause/resume/end)` 开启、暂停、恢复、结束接管。开启后特效常驻，**跨多轮工具调用与多轮 agent 回合都不中断**，单步动作完成不会收起特效。
 - **不做自动超时收尾**：没有「一段时间没动作就自动暂停/结束」的定时器，也没有自动恢复。接管只由 agent 显式 end、真人点状态岛终止或 `session_control(terminate)` 收起；`session_close` 只暂停当前 Gate 并使旧租约失效，保留 native/HUD，下一次 `session_open` 复用同一 Gate。
-- `takeover_control`、`takeover_target`、`takeover_status` 均不需要 sid，因此即使没有 session，agent 仍可结束、切换和查询接管。
+- `takeover_control`、`takeover_target`、`takeover_status` 均不需要 sid，因此即使没有 session，agent 仍可结束、切换和查询接管；无 session 时 `takeover_control(start)` 会自行建立可视化表面。
+- **会话边界不得复活特效**：新建或复用 HUD 时必须先拿到当前接管状态再画第一帧。接管为 ended 时新会话的特效保持收起，只有 agent 再次 start 才重新出现；paused 时新会话仍为已暂停；active 时新会话仍常驻。
 - 人点的暂停/终止钮仍然优先于 agent；会话终止仍强制结束接管。
 - 会话语义不变：`session_open` / `session_control` / `session_close` 决定 agent 能否驱动本机；接管生命周期独立于会话，决定特效是否在屏上。
 

@@ -201,6 +201,49 @@ impl Daemon {
         };
         serde_json::to_value(response).ok()
     }
+    /// Make sure a native surface exists for the takeover tools.
+    ///
+    /// The takeover outlives any session, so the agent may start it with no session
+    /// open. A surface that was dropped with the last session must then be rebuilt,
+    /// and it must come up already knowing the takeover state, or it would draw the
+    /// session's own state and revive an effect the agent ended.
+    #[cfg(windows)]
+    fn ensure_native_surface(&mut self) -> Result<()> {
+        if self.native.is_some() {
+            return Ok(());
+        }
+        if self.session.is_some() {
+            // A session is already bound to its own gate. Building a surface now
+            // would give the injector a different gate, so the session's leases
+            // would never validate. The surface is reported as unavailable instead.
+            return Err(SkydiveError::new(
+                ErrorCode::PlatformUnsupported,
+                self.native_error
+                    .clone()
+                    .unwrap_or_else(|| "native adapter unavailable".into()),
+            ));
+        }
+        let gate = Gate::new();
+        match crate::windows::WindowsPlatform::new_with_takeover(
+            gate.clone(),
+            self.takeover.state(),
+        ) {
+            Ok(p) => {
+                self.native = Some(p);
+                self.native_error = None;
+            }
+            Err(e) => {
+                self.native_error = Some(e.to_string());
+                return Err(SkydiveError::new(
+                    ErrorCode::PlatformUnsupported,
+                    self.native_error
+                        .clone()
+                        .unwrap_or_else(|| "native adapter unavailable".into()),
+                ));
+            }
+        }
+        Ok(())
+    }
     fn call(&mut self, name: &str, args: &Value) -> Result<Value> {
         #[cfg(windows)]
         if self.takeover.state().shows_effect()
@@ -256,7 +299,10 @@ impl Daemon {
                         self.native = None;
                     }
                     if self.native.is_none() {
-                        match crate::windows::WindowsPlatform::new(gate.clone()) {
+                        match crate::windows::WindowsPlatform::new_with_takeover(
+                            gate.clone(),
+                            self.takeover.state(),
+                        ) {
                             Ok(p) => {
                                 self.native = Some(p);
                                 self.native_error = None;
@@ -265,6 +311,11 @@ impl Daemon {
                                 self.native_error = Some(e.to_string());
                             }
                         }
+                    }
+                    // A reused HUD already knows the takeover, but publishing it again
+                    // keeps the HUD and the daemon from ever disagreeing about it.
+                    if let Some(platform) = self.native.as_ref() {
+                        let _ = platform.hud.takeover(self.takeover.state());
                     }
                     self.takeover.session_opened();
                 }
@@ -326,6 +377,11 @@ impl Daemon {
                 let action = args.get("action").and_then(Value::as_str).unwrap_or("");
                 #[cfg(windows)]
                 {
+                    // Starting a takeover needs a surface to draw on, and the agent
+                    // may do that with no session open.
+                    if action == "start" {
+                        self.ensure_native_surface()?;
+                    }
                     let p = self.native.as_ref().ok_or_else(|| {
                         SkydiveError::new(
                             ErrorCode::PlatformUnsupported,
