@@ -13,8 +13,8 @@ use crate::{
         ACCENT_HI, BORDER_DEPTH, BUTTON_DARK, BUTTON_INK, CYAN, Circle, HudState, INK,
         ISLAND_ALPHA, ISLAND_BOTTOM, ISLAND_EDGE, ISLAND_MARGIN, ISLAND_TOP, LUT_LEN, Layout, Mode,
         Motion, Rect, Rgb, STOP_TEXT, TEXT, Transform, border_interval_ms, border_lut, control_at,
-        flow_offset, island_interval_ms, mix, mode_for, motion_between, pill_contains,
-        pointer_interval_ms, state_color, state_word, strip_profile, transition_ms, word_color,
+        flow_offset, island_interval_ms, mix, motion_between, pill_contains, pointer_interval_ms,
+        state_color, state_word, strip_profile, transition_ms, word_color,
     },
 };
 use ::windows::{
@@ -63,6 +63,10 @@ const TICK_MS: u64 = 16;
 enum Request {
     Update(Value),
     Capture(bool),
+    /// Show the effect on this display only, moving it off every other display.
+    Target(String),
+    /// The agent's takeover state, which decides whether the effect is on screen.
+    Takeover(crate::takeover::TakeoverState),
     Probe,
     Shutdown,
 }
@@ -107,6 +111,14 @@ impl RuntimeHud {
     }
     pub fn include_capture(&self, include: bool) -> Result<()> {
         self.request(Request::Capture(include)).map(|_| ())
+    }
+    /// Move the whole effect to `display_id`. Every other display is cleared at once.
+    pub fn target(&self, display_id: &str) -> Result<Value> {
+        self.request(Request::Target(display_id.to_owned()))
+    }
+    /// Tell the HUD where the agent's takeover is in its lifecycle.
+    pub fn takeover(&self, state: crate::takeover::TakeoverState) -> Result<Value> {
+        self.request(Request::Takeover(state))
     }
     pub fn diagnostics(&self) -> Result<Value> {
         self.request(Request::Probe)
@@ -387,28 +399,65 @@ impl Layer {
     /// first appears, so the creation order keeps the island above the band and the
     /// pointer above both.
     fn present(&mut self, canvas: &Canvas) -> Result<()> {
-        let len = (self.width() * self.height() * 4) as usize;
-        if canvas.data.len() != len {
+        self.present_region(canvas, None)
+    }
+
+    /// Copy only `dirty` (x, y, w, h) of the canvas into the DIB, in window-local
+    /// pixels, then submit the whole window from the DIB origin.
+    ///
+    /// A steady island repaints only its breathing dot, so copying the entire canvas
+    /// would move the whole window for a few dozen changed pixels. The window is always
+    /// submitted at its full geometry and from the DIB origin, which is what
+    /// `UpdateLayeredWindow` requires to actually update anything. The region is
+    /// clamped to the window, so an out-of-range region can never read past the DIB.
+    fn present_region(
+        &mut self,
+        canvas: &Canvas,
+        dirty: Option<(i32, i32, i32, i32)>,
+    ) -> Result<()> {
+        let full = (self.width() * self.height() * 4) as usize;
+        if canvas.data.len() != full {
             return Err(unavailable("HUD layer size changed under the canvas"));
         }
-        let point = POINT {
-            x: self.rect.left,
-            y: self.rect.top,
+        // The window keeps its full geometry and the source starts at the DIB origin;
+        // see `present_geometry` for why both are required. `dirty` only limits which
+        // pixels are copied into the DIB, which leaves the previous frame intact
+        // everywhere else.
+        let (point, size, src) = present_geometry(&self.rect, dirty);
+        let (rx, ry, rw, rh) = match dirty {
+            Some((x, y, w, h)) => {
+                let x0 = x.clamp(0, self.width());
+                let y0 = y.clamp(0, self.height());
+                let x1 = (x + w).clamp(0, self.width());
+                let y1 = (y + h).clamp(0, self.height());
+                (x0, y0, (x1 - x0).max(0), (y1 - y0).max(0))
+            }
+            None => (0, 0, self.width(), self.height()),
         };
-        let size = SIZE {
-            cx: self.width(),
-            cy: self.height(),
-        };
-        let src = POINT::default();
+        if rw <= 0 || rh <= 0 {
+            return Ok(());
+        }
+        let _ = src;
+        let stride = self.width() as usize * 4;
+        let row = rw as usize * 4;
         let blend = BLENDFUNCTION {
             BlendOp: 0,
             BlendFlags: 0,
             SourceConstantAlpha: 255,
             AlphaFormat: 1,
         };
-        // SAFETY: all handles live on this thread; dimensions match the DIB.
+        // SAFETY: all handles live on this thread; every row copied lies inside the DIB,
+        // because the region was clamped to the window above.
         unsafe {
-            std::ptr::copy_nonoverlapping(canvas.data.as_ptr(), self.bits, len);
+            for line in 0..rh as usize {
+                let from = (ry as usize + line) * stride + rx as usize * 4;
+                let to = from;
+                std::ptr::copy_nonoverlapping(
+                    canvas.data.as_ptr().add(from),
+                    self.bits.add(to),
+                    row,
+                );
+            }
             UpdateLayeredWindow(
                 self.hwnd,
                 self.screen,
@@ -548,6 +597,72 @@ fn strip_areas(display: &RECT) -> [(Edge, RECT); 4] {
             ),
         ),
     ]
+}
+
+/// The four band strips of one display, when it is the takeover target.
+///
+/// Pure, so a target switch can be checked without a second monitor attached. Only
+/// the target display is drawn: every other display gets nothing.
+fn target_strips(display: &RECT) -> [(Edge, RECT); 4] {
+    strip_areas(display)
+}
+
+/// True when a physical screen point lies inside this display.
+///
+/// The right and bottom edges are exclusive, so a point on a shared edge belongs to
+/// exactly one display and a point in a gap between displays belongs to none.
+fn point_on_display(display: &RECT, point: (i32, i32)) -> bool {
+    point.0 >= display.left
+        && point.0 < display.right
+        && point.1 >= display.top
+        && point.1 < display.bottom
+}
+
+/// The state an update would produce, refused before it is committed.
+///
+/// Every check runs against a candidate; the caller commits only when this returns
+/// `Ok`. Checking after committing would leave a rejected pointer point in the live
+/// state, and every later update would then be refused for a reason the caller can no
+/// longer see.
+fn validated_state(current: &HudState, args: &Value, target: &RECT) -> Result<HudState> {
+    let mut candidate = current.clone();
+    candidate.update(args)?;
+    if let Some(point) = candidate.pointer
+        && !point_on_display(target, point)
+    {
+        return Err(SkydiveError::new(
+            ErrorCode::InvalidRequest,
+            "the AI pointer point is not on the display this takeover drives",
+        ));
+    }
+    Ok(candidate)
+}
+
+/// The geometry one present submits to `UpdateLayeredWindow`.
+///
+/// Two constraints, both measured on this machine:
+///
+/// 1. `pptDst` and `psize` redefine the whole window, so they must always be the full
+///    window. A dirty-region size here shrinks the window to that region.
+/// 2. The source rectangle is `pptSrc` plus `psize`, and the DIB is exactly the window
+///    size. A source point inside the window therefore makes the source rectangle
+///    overrun the DIB, and `UpdateLayeredWindow` then reports success while updating
+///    nothing at all. The source must start at the DIB origin.
+///
+/// `dirty` only limits which rows the caller copies into the DIB; the previous frame
+/// stays intact everywhere else, so a steady frame still saves the copy.
+fn present_geometry(window: &RECT, _dirty: Option<(i32, i32, i32, i32)>) -> (POINT, SIZE, POINT) {
+    (
+        POINT {
+            x: window.left,
+            y: window.top,
+        },
+        SIZE {
+            cx: window.right - window.left,
+            cy: window.bottom - window.top,
+        },
+        POINT { x: 0, y: 0 },
+    )
 }
 
 /// Where the island window sits on the display it is placed on.
@@ -1049,6 +1164,10 @@ struct View {
     last_border: Option<Instant>,
     last_island: Option<Instant>,
     last_pointer: Option<Instant>,
+    /// The display the effect belongs to. Nothing is drawn on any other display.
+    target_display: RECT,
+    /// The agent's takeover state; it decides whether the effect is on screen at all.
+    takeover: crate::takeover::TakeoverState,
     pointer_pos: (f32, f32),
     pointer_prev: (f32, f32),
     pointer_from: (f32, f32),
@@ -1114,6 +1233,8 @@ impl View {
             base_key: None,
             pointer,
             pointer_canvas: Canvas::new(POINTER_SIZE, POINTER_SIZE),
+            target_display: primary.physical,
+            takeover: crate::takeover::TakeoverState::Idle,
             layout,
             text: TextRenderer::new(),
             state: HudState::default(),
@@ -1138,6 +1259,81 @@ impl View {
             last_error: None,
             stats: Stats::new(),
         })
+    }
+
+    /// Move the whole effect to another display.
+    ///
+    /// Every strip of the old display is hidden in this call, the island window is
+    /// moved onto the new display at that display's own scale, and the pointer is
+    /// dropped rather than left floating over a display the agent left. The change is
+    /// immediate: after this returns, only the new display carries the effect.
+    fn set_target(&mut self, display_id: &str) -> Result<Value> {
+        let entry = super::display::entry_for(display_id)?;
+        let area = entry.physical;
+        let layout = Layout::new(entry.dpi_scale as f32);
+
+        // Old display: nothing may stay behind.
+        for strip in &mut self.strips {
+            strip.layer.hide();
+        }
+
+        // New display: rebuild the band for this display only.
+        self.strips.clear();
+        self.rings.clear();
+        self.rings.push(Ring::new(area));
+        for (edge, strip_area) in target_strips(&area) {
+            let (w, h) = (
+                (strip_area.right - strip_area.left) as usize,
+                (strip_area.bottom - strip_area.top) as usize,
+            );
+            let layer = Layer::new(strip_area, false)?;
+            layer.raise();
+            self.strips.push(Strip {
+                layer,
+                canvas: Canvas::new(w, h),
+                edge,
+                display: area,
+                corners: corner_cells(&area, (strip_area.left, strip_area.top), w, h),
+            });
+        }
+
+        // The island and its shadow move with the band, at the new display's scale.
+        let island_area = island_rect(&area, &layout);
+        self.shadow = Layer::new(island_area, false)?;
+        self.island = Layer::new(island_area, true)?;
+        self.shadow.raise();
+        self.island.raise();
+        self.pointer.raise();
+        let (cw, ch) = (layout.window.w as usize, layout.window.h as usize);
+        self.layout = layout;
+        self.island_canvas = Canvas::new(cw, ch);
+        self.island_base = Canvas::new(cw, ch);
+        self.shadow_canvas = Canvas::new(cw, ch);
+        self.shadow_mask =
+            blurred_pill_mask(cw, ch, self.layout.pill, self.layout.radius, 16.0, 0.0);
+        self.shadow_key = None;
+        self.base_key = None;
+        self.target_display = area;
+
+        // The pointer must not appear to be somewhere the agent is not operating.
+        self.state.pointer = None;
+        self.pointer_target = None;
+        self.pointer_move = None;
+        self.pointer.hide();
+        self.trail = 0.0;
+        self.click_at = None;
+        self.last_border = None;
+        self.last_island = None;
+        self.last_pointer = None;
+        self.dirty = true;
+        Ok(json!({"targetDisplay": entry.id()}))
+    }
+
+    /// Record where the agent's takeover is, and repaint at once.
+    fn set_takeover(&mut self, state: crate::takeover::TakeoverState) -> Value {
+        self.takeover = state;
+        self.dirty = true;
+        json!({"takeover": state.as_str()})
     }
 
     fn layers(&self) -> Vec<&Layer> {
@@ -1186,10 +1382,13 @@ impl View {
     }
 
     fn update(&mut self, args: &Value, gate: &Gate) -> Result<Value> {
-        self.state.update(args)?;
-        if let Some((x, y)) = self.state.pointer {
+        // Validate first, commit second: a refused update must leave the live state
+        // exactly as it was.
+        let candidate = validated_state(&self.state, args, &self.target_display)?;
+        if let Some((x, y)) = candidate.pointer {
             super::display::entry_at_physical(x, y)?;
         }
+        self.state = candidate;
         self.preview = true;
         let now = Instant::now();
         if self.state.click {
@@ -1205,7 +1404,7 @@ impl View {
         self.stats.ticks += 1;
         self.frames += 1;
         let status = gate.status();
-        let target = mode_for(&status.state, self.preview);
+        let target = crate::takeover::takeover_mode(self.takeover, &status.state, self.preview);
         if target != self.mode {
             let from = self.mode;
             self.transition = Some((self.pose, target, transition_ms(from, target), now));
@@ -1358,7 +1557,15 @@ impl View {
             alpha,
             super::mono_ms(),
         );
-        self.island.present(&self.island_canvas)?;
+        // A rebuilt island changes everywhere, so it is submitted whole; a steady frame
+        // changes only the breathing dot, so only that region is submitted.
+        let dirty_region = if rebuild {
+            None
+        } else {
+            Some((x0 as i32, y0 as i32, (reach * 2) as i32, (reach * 2) as i32))
+        };
+        self.island
+            .present_region(&self.island_canvas, dirty_region)?;
         self.stats.island += 1;
 
         let shadow_key = (pose.island_dy * 2.0).round() as i32;
@@ -1500,6 +1707,17 @@ impl View {
                 "shadowAboveBand": self.strips.first().is_some_and(|s| self.shadow.is_above(&s.layer)),
             },
             "clickThrough": through,
+            "targetDisplay": [
+                self.target_display.left,
+                self.target_display.top,
+                self.target_display.right,
+                self.target_display.bottom
+            ],
+            "strips": self
+                .strips
+                .iter()
+                .map(|s| [s.layer.rect.left, s.layer.rect.top, s.layer.rect.right, s.layer.rect.bottom])
+                .collect::<Vec<_>>(),
             "islandRect": [r.left, r.top, r.right, r.bottom],
             "pauseButton": screen_point(self.layout.pause.cx, self.layout.pause.cy),
             "stopButton": screen_point(self.layout.stop.cx, self.layout.stop.cy),
@@ -1907,6 +2125,8 @@ fn run(gate: Gate, rx: Receiver<Command>, ready: Sender<Result<()>>) {
                         .capture(include)
                         .map(|_| json!({"includeOverlay": include})),
                     Request::Update(args) => view.update(&args, &gate),
+                    Request::Target(display_id) => view.set_target(&display_id),
+                    Request::Takeover(state) => Ok(view.set_takeover(state)),
                     Request::Probe => Ok(view.probe(&gate)),
                 };
                 let _ = reply.send(result);
@@ -2228,6 +2448,391 @@ mod tests {
         }
     }
 
+    /// The effect belongs to one display at a time: only the target display's strips
+    /// are ever drawn, and the island is placed on that display at that display's own
+    /// scale. A display that is not the target gets nothing.
+    #[test]
+    fn only_the_target_display_is_drawn_and_it_uses_its_own_scale() {
+        let topology = [
+            (rect(0, 0, 1920, 1080), 1.25_f32, true),
+            (rect(1920, 0, 3840, 1080), 1.0, false),
+            (rect(3840, 0, 5280, 900), 1.0, false),
+        ];
+        for (target, display) in [(0usize, topology[0]), (1, topology[1]), (2, topology[2])] {
+            let (area, scale) = (display.0, display.1);
+            let others: Vec<RECT> = topology
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| *i != target)
+                .map(|(_, d)| d.0)
+                .collect();
+
+            let strips = target_strips(&area);
+            assert_eq!(strips.len(), 4, "the target display gets its four edges");
+            for (_, strip) in &strips {
+                assert!(
+                    strip.left >= area.left
+                        && strip.top >= area.top
+                        && strip.right <= area.right
+                        && strip.bottom <= area.bottom,
+                    "a strip leaves the target display: {strip:?} vs {area:?}"
+                );
+                for other in &others {
+                    assert!(
+                        strip.right <= other.left
+                            || strip.left >= other.right
+                            || strip.bottom <= other.top
+                            || strip.top >= other.bottom,
+                        "a strip of the target reaches into another display"
+                    );
+                }
+            }
+
+            let layout = Layout::new(scale);
+            let island = island_rect(&area, &layout);
+            let pill = (
+                island.left + layout.pill.x,
+                island.top + layout.pill.y,
+                layout.pill.w,
+                layout.pill.h,
+            );
+            assert!(
+                pill.0 >= area.left
+                    && pill.1 >= area.top
+                    && pill.0 + pill.2 <= area.right
+                    && pill.1 + pill.3 <= area.bottom,
+                "the painted pill leaves the target display"
+            );
+            for other in &others {
+                assert!(
+                    pill.0 + pill.2 <= other.left
+                        || pill.0 >= other.right
+                        || pill.1 + pill.3 <= other.top
+                        || pill.1 >= other.bottom,
+                    "the pill overlaps a display that is not the target"
+                );
+            }
+        }
+    }
+
+    /// Switching target moves the whole effect: the strips of the old display are no
+    /// longer drawn at all, and the new display gets all four of its own.
+    #[test]
+    fn switching_target_leaves_the_old_display_with_nothing() {
+        let first = rect(0, 0, 1920, 1080);
+        let second = rect(1920, 0, 3840, 1080);
+        let before = target_strips(&first);
+        let after = target_strips(&second);
+        assert_eq!(before.len(), 4);
+        assert_eq!(after.len(), 4);
+        for (_, strip) in &before {
+            assert!(
+                strip.right <= second.left,
+                "the old display still draws on the new one"
+            );
+        }
+        for (_, strip) in &after {
+            assert!(
+                strip.left >= second.left,
+                "the new display draws on the old one"
+            );
+        }
+    }
+
+    /// A pointer position belongs to the target display: a point on another display
+    /// is refused rather than drawn on the target, so the AI pointer can never appear
+    /// to be somewhere the agent is not operating.
+    #[test]
+    fn a_pointer_point_off_the_target_display_is_refused() {
+        let target = rect(1920, 0, 3840, 1080);
+        assert!(point_on_display(&target, (2880, 540)));
+        assert!(point_on_display(&target, (1920, 0)));
+        assert!(
+            !point_on_display(&target, (1919, 540)),
+            "one pixel left is another display"
+        );
+        assert!(
+            !point_on_display(&target, (3840, 540)),
+            "the right edge is exclusive"
+        );
+        assert!(
+            !point_on_display(&target, (2880, 1080)),
+            "the bottom edge is exclusive"
+        );
+    }
+
+    /// A gap between two displays is not part of either: a point in it belongs to no
+    /// display, so the effect can never be drawn there.
+    #[test]
+    fn a_point_in_a_gap_between_displays_is_on_no_display() {
+        let left = rect(0, 0, 1920, 1080);
+        let right = rect(2400, 0, 4800, 1350);
+        let gap_point = (2100, 500);
+        assert!(!point_on_display(&left, gap_point));
+        assert!(!point_on_display(&right, gap_point));
+    }
+
+    /// A refused pointer update leaves no trace. This is the ordering the live HUD
+    /// depends on: checking after committing would keep the rejected point, and every
+    /// later update would then be refused for a reason the caller can no longer see.
+    #[test]
+    fn a_refused_pointer_update_leaves_the_state_untouched() {
+        let target = rect(1920, 0, 3840, 1080);
+        let mut live = HudState::default();
+        live = validated_state(
+            &live,
+            &json!({"text":"good","pointerX":2880,"pointerY":540}),
+            &target,
+        )
+        .expect("a point on the target display is accepted");
+        assert_eq!(live.pointer, Some((2880, 540)));
+
+        // An update whose point is off the target must be refused and must not be
+        // committed: the caller keeps the state it had.
+        let refused = validated_state(
+            &live,
+            &json!({"text":"off target","pointerX":100,"pointerY":100}),
+            &target,
+        );
+        assert!(
+            refused.is_err(),
+            "a point off the target display must be refused"
+        );
+        assert_eq!(
+            live.pointer,
+            Some((2880, 540)),
+            "the live state must be untouched"
+        );
+        assert_eq!(live.text, "good", "the refused text must not be committed");
+
+        // And the next valid update is accepted again, which it would not be if the
+        // rejected point had been left behind.
+        let next = validated_state(
+            &live,
+            &json!({"text":"next","pointerX":2000,"pointerY":100}),
+            &target,
+        )
+        .expect("a later valid update must still be accepted");
+        assert_eq!(next.pointer, Some((2000, 100)));
+        assert_eq!(next.text, "next");
+    }
+
+    /// A point in a gap between two displays belongs to neither, so it is refused too.
+    #[test]
+    fn a_pointer_point_in_a_gap_is_refused() {
+        let target = rect(2400, 0, 4800, 1350);
+        let live = HudState::default();
+        assert!(
+            validated_state(&live, &json!({"pointerX":2100,"pointerY":500}), &target).is_err(),
+            "a point in the gap between displays must be refused"
+        );
+    }
+
+    /// A steady present must put its new frame on the window, not merely return Ok.
+    ///
+    /// `UpdateLayeredWindow` reports success even when the source rectangle it is given
+    /// reaches past the DIB, and then it updates nothing at all. The island DIB is the
+    /// size of the window, so a source point inside the window makes the source
+    /// rectangle overrun the DIB and every steady frame silently disappears. That is
+    /// what this test catches: it presents two different frames and reads the window
+    /// back, so a silent no-op cannot pass.
+    ///
+    /// The window is created far off the virtual desktop and never activated, so the
+    /// test cannot disturb what is on a real screen.
+    #[test]
+    fn a_steady_present_puts_its_second_frame_on_the_window() {
+        use ::windows::Win32::Foundation::{COLORREF, POINT, SIZE};
+        use ::windows::Win32::Graphics::Gdi::{
+            BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS,
+            DeleteDC, DeleteObject, GetDC, ReleaseDC, SelectObject,
+        };
+        use ::windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
+        use ::windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use ::windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, RegisterClassExW, SW_SHOWNOACTIVATE, ShowWindow,
+            WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+        };
+        use ::windows::core::PCWSTR;
+
+        // Far outside any display, so nothing can appear on a real screen.
+        const OFFSCREEN: i32 = -20_000;
+        const RED: [u8; 4] = [0, 0, 255, 255];
+        const GREEN: [u8; 4] = [0, 255, 0, 255];
+        const W: i32 = 200;
+        const H: i32 = 100;
+        let (w, h) = (W, H);
+
+        unsafe extern "system" fn probe_proc(
+            hwnd: HWND,
+            msg: u32,
+            w: WPARAM,
+            l: LPARAM,
+        ) -> LRESULT {
+            // SAFETY: forwarding to the default window procedure.
+            unsafe { DefWindowProcW(hwnd, msg, w, l) }
+        }
+
+        let class: Vec<u16> = "SkydiveSteadyPresentProbe\0".encode_utf16().collect();
+        let title: Vec<u16> = "probe\0".encode_utf16().collect();
+        // SAFETY: a private class, window, DC and DIB, all released before returning.
+        unsafe {
+            let instance = GetModuleHandleW(None).expect("module handle");
+            let desc = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                lpfnWndProc: Some(
+                    probe_proc as unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT,
+                ),
+                hInstance: instance.into(),
+                lpszClassName: PCWSTR(class.as_ptr()),
+                ..Default::default()
+            };
+            let _ = RegisterClassExW(&desc);
+            let hwnd = CreateWindowExW(
+                WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                PCWSTR(class.as_ptr()),
+                PCWSTR(title.as_ptr()),
+                WS_POPUP,
+                OFFSCREEN,
+                OFFSCREEN,
+                w,
+                h,
+                HWND::default(),
+                HMENU::default(),
+                instance,
+                None,
+            )
+            .expect("probe window");
+            let screen = GetDC(HWND::default());
+            let memory = CreateCompatibleDC(screen);
+            let mut info = BITMAPINFO::default();
+            info.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+            info.bmiHeader.biWidth = w;
+            info.bmiHeader.biHeight = -h;
+            info.bmiHeader.biPlanes = 1;
+            info.bmiHeader.biBitCount = 32;
+            let mut bits = std::ptr::null_mut();
+            let bitmap = CreateDIBSection(memory, &info, DIB_RGB_COLORS, &mut bits, None, 0)
+                .expect("probe DIB");
+            let previous = SelectObject(memory, bitmap);
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+
+            let fill = |color: [u8; 4]| {
+                let pixels = std::slice::from_raw_parts_mut(bits as *mut u8, (w * h * 4) as usize);
+                for px in pixels.as_chunks_mut::<4>().0 {
+                    px.copy_from_slice(&color);
+                }
+            };
+            let present = |size: SIZE, src: POINT| {
+                let dst = POINT {
+                    x: OFFSCREEN,
+                    y: OFFSCREEN,
+                };
+                let blend = BLENDFUNCTION {
+                    BlendOp: 0,
+                    BlendFlags: 0,
+                    SourceConstantAlpha: 255,
+                    AlphaFormat: 1,
+                };
+                UpdateLayeredWindow(
+                    hwnd,
+                    screen,
+                    Some(&dst),
+                    Some(&size),
+                    memory,
+                    Some(&src),
+                    COLORREF(0),
+                    Some(&blend),
+                    ULW_ALPHA,
+                )
+                .expect("UpdateLayeredWindow must report success");
+            };
+            let centre = || {
+                let dc = CreateCompatibleDC(screen);
+                let mut read = BITMAPINFO::default();
+                read.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+                read.bmiHeader.biWidth = w;
+                read.bmiHeader.biHeight = -h;
+                read.bmiHeader.biPlanes = 1;
+                read.bmiHeader.biBitCount = 32;
+                let mut out = std::ptr::null_mut();
+                let target = CreateDIBSection(dc, &read, DIB_RGB_COLORS, &mut out, None, 0)
+                    .expect("readback DIB");
+                let target_previous = SelectObject(dc, target);
+                assert!(
+                    PrintWindow(hwnd, dc, PRINT_WINDOW_FLAGS(2)).as_bool(),
+                    "PrintWindow must succeed"
+                );
+                let pixels = std::slice::from_raw_parts(out as *const u8, (w * h * 4) as usize);
+                let at = ((h / 2) * w + w / 2) as usize * 4;
+                let px = [pixels[at], pixels[at + 1], pixels[at + 2], pixels[at + 3]];
+                SelectObject(dc, target_previous);
+                let _ = DeleteObject(target);
+                let _ = DeleteDC(dc);
+                px
+            };
+
+            // First frame: a full present, which always works.
+            fill(RED);
+            present(SIZE { cx: w, cy: h }, POINT { x: 0, y: 0 });
+            assert_eq!(centre(), RED, "the first frame must reach the window");
+
+            // Second frame through the geometry the steady path submits. This is the
+            // frame that used to disappear without any error.
+            fill(GREEN);
+            let (dst, size, src) = present_geometry(
+                &rect(OFFSCREEN, OFFSCREEN, OFFSCREEN + w, OFFSCREEN + h),
+                Some((50, 25, 60, 60)),
+            );
+            present(size, src);
+            assert_eq!(
+                centre(),
+                GREEN,
+                "a steady present must reach the window; it silently updated nothing"
+            );
+
+            SelectObject(memory, previous);
+            let _ = DeleteObject(bitmap);
+            let _ = DeleteDC(memory);
+            let _ = ReleaseDC(HWND::default(), screen);
+            let _ = DestroyWindow(hwnd);
+            let _ = dst;
+        }
+    }
+
+    /// A present must always submit the whole window, whatever region changed.
+    ///
+    /// `UpdateLayeredWindow` redefines the window from the position and size it is
+    /// given, so submitting only the breathing-dot region would shrink the island
+    /// window to that region and the rest of the island would vanish from the screen.
+    #[test]
+    fn a_present_always_submits_the_whole_window() {
+        let window = rect(4199, -12, 4921, 128);
+        let (w, h) = (window.right - window.left, window.bottom - window.top);
+        for dirty in [
+            None,
+            Some((40, 40, 60, 60)),
+            Some((0, 0, 1, 1)),
+            Some((-50, -50, 10, 10)),
+            Some((w + 100, h + 100, 20, 20)),
+        ] {
+            let (dst, size, src) = present_geometry(&window, dirty);
+            assert_eq!(
+                (dst.x, dst.y),
+                (window.left, window.top),
+                "the window must not move for {dirty:?}"
+            );
+            assert_eq!(
+                (size.cx, size.cy),
+                (w, h),
+                "the window must keep its full size for {dirty:?}"
+            );
+            assert_eq!(
+                (src.x, src.y),
+                (0, 0),
+                "the source must start at the DIB origin for {dirty:?}: the DIB is the window size, so any other source rectangle overruns it"
+            );
+        }
+    }
     /// The band layers disappear once the band has fully retreated.
     #[test]
     fn a_fully_retreated_band_draws_nothing() {

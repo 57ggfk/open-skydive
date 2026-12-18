@@ -64,6 +64,8 @@ impl MonitorEntry {
             physical_height: self.physical_height().max(1),
             dpi_scale: self.dpi_scale,
             primary: self.primary,
+            physical_x: self.physical.left,
+            physical_y: self.physical.top,
         }
     }
 }

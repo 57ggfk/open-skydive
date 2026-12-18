@@ -8,6 +8,7 @@ pub mod render;
 pub mod repeat;
 pub mod security;
 pub mod session;
+pub mod takeover;
 pub mod tools;
 pub mod types;
 pub mod visual;

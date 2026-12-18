@@ -31,6 +31,9 @@ fn every_tool_has_ordered_seven_sections_and_known_errors() {
         "session_configure",
         "session_control",
         "session_visual_update",
+        "takeover_control",
+        "takeover_target",
+        "display_list",
     ]
     .into_iter()
     .map(str::to_owned)
