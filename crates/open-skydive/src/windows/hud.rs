@@ -2681,6 +2681,130 @@ mod tests {
         }
     }
 
+    /// The corner cells must fade inward, not stay at full strength.
+    ///
+    /// The depth of a corner cell is its distance to the nearest display edge, and
+    /// the band profile reads it as the glow strength: a deeper cell is dimmer. The
+    /// cells along the inner rows of the top band therefore run from the bright core
+    /// out to transparent. Measured from the strip rectangle instead of the display,
+    /// the distance to the bottom edge is tiny everywhere, so every cell would sit
+    /// at depth zero and the fade would become a hard edge.
+    #[test]
+    fn the_corner_cells_fade_inward_instead_of_staying_solid() {
+        let display = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        let profile = strip_profile(1.0, 1.0, 0.0);
+        let core = crate::visual::BORDER_CORE as usize;
+        for edge in [Edge::Top, Edge::Bottom] {
+            let area = match edge {
+                Edge::Top => RECT {
+                    left: 0,
+                    top: 0,
+                    right: 1920,
+                    bottom: 28,
+                },
+                _ => RECT {
+                    left: 0,
+                    top: 1052,
+                    right: 1920,
+                    bottom: 1080,
+                },
+            };
+            // The cells come from the view that the creation path builds, so a
+            // strip rectangle there would show up here.
+            let view =
+                View::create_for_target(crate::takeover::TakeoverState::Active, display, 1.0)
+                    .expect("the view must start");
+            let strip = view
+                .strips
+                .iter()
+                .find(|s| s.edge == edge)
+                .expect("the view must carry the strip");
+            let cells = &strip.corners;
+            assert!(!cells.is_empty(), "the {edge:?} strip must have corners");
+            let deepest = cells.iter().map(|c| c.depth).max().expect("a depth");
+            let shallowest = cells.iter().map(|c| c.depth).min().expect("a depth");
+            assert_eq!(
+                shallowest, 0,
+                "the cell on the display edge must sit at depth zero"
+            );
+            // The corner block is 28 by 28, so the deepest cell of the top band is
+            // 27 steps from the display edge: the fade must reach the whole depth
+            // of the glow, not stop at the edge of the solid core.
+            assert!(
+                deepest > core,
+                "the {edge:?} corners must reach the deep part of the band, got {deepest}"
+            );
+            // The profile is the visible strength: the solid core is the bright
+            // part, and every cell deeper than it fades further.
+            let bright = profile[shallowest];
+            let dim = profile[deepest.min(profile.len() - 1)];
+            assert!(
+                dim < bright,
+                "the {edge:?} corners must fade: depth {deepest} is {dim}, depth {shallowest} is {bright}"
+            );
+            // Past the solid core the strength must fall away step by step, so the
+            // inward fade of the band is a gradient and not a hard edge.
+            let mut previous = profile[core];
+            for (depth, value) in profile.iter().enumerate().skip(core + 1) {
+                assert!(
+                    *value <= previous,
+                    "the {edge:?} glow must fall away: depth {depth} is {value} after {previous}"
+                );
+                previous = *value;
+            }
+            assert!(
+                previous < profile[core],
+                "the {edge:?} corners must fade to transparent at the deep end"
+            );
+            // The perimeter positions come from the whole display, so they are
+            // measured against its full width and height. A strip rectangle
+            // shortens that height by the depth of the band, and every corner
+            // would sit at another place along the band.
+            let perimeter = 2 * (display.right - display.left) + 2 * (display.bottom - display.top);
+            let w = (area.right - area.left) as usize;
+            let h = (area.bottom - area.top) as usize;
+            let display_reference = corner_cells(&display, (area.left, area.top), w, h);
+            assert_eq!(
+                cells.len(),
+                display_reference.len(),
+                "the {edge:?} corners must be measured from the whole display"
+            );
+            for (index, (cell, expected)) in cells.iter().zip(display_reference.iter()).enumerate()
+            {
+                assert_eq!(
+                    cell.near, expected.near,
+                    "the {edge:?} corner {index} must sit at the perimeter position of the whole display"
+                );
+                assert_eq!(
+                    cell.far, expected.far,
+                    "the {edge:?} corner {index} must sit at the perimeter position of the whole display"
+                );
+                assert!(
+                    cell.near >= 0 && cell.near < perimeter as i64,
+                    "the {edge:?} corner position {} must sit on the display perimeter",
+                    cell.near
+                );
+                assert!(
+                    cell.far >= 0 && cell.far < perimeter as i64,
+                    "the {edge:?} corner position {} must sit on the display perimeter",
+                    cell.far
+                );
+            }
+            // The cells of the corner block reach the deep part of the glow, so the
+            // corner really is a gradient over its whole height.
+            let deep_cells = cells.iter().filter(|c| c.depth > core).count();
+            assert!(
+                deep_cells > 0,
+                "the {edge:?} corners must reach into the fading part of the band"
+            );
+        }
+    }
+
     /// The creation path and the target switch must draw the same corners.
     ///
     /// The corners are measured from the whole display, never from the strip: the
