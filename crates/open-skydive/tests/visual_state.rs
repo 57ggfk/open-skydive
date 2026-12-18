@@ -340,21 +340,24 @@ fn flow_wraps_once_around_the_perimeter() {
 /// A takeover that runs for a long time must stay inside the 1-3% budget of one core.
 ///
 /// The cost of a running takeover is a rate: how many band frames and island frames it
-/// asks for per second, times what one frame costs. Measured on this machine a band
-/// frame costs about 1.24 ms and an island frame about 0.76 ms, so the steady rates are
-/// what decide whether a long-running takeover stays inside the budget.
+/// asks for per second, times what one frame costs, plus the fixed cost of the HUD loop
+/// itself. Every constant here was measured with each frame actually reaching the
+/// screen, on the 125% display where both windows are largest.
 #[test]
 fn a_long_running_takeover_stays_inside_the_three_percent_budget() {
-    // Worst measured display: 125%, where the island window is largest.
-    const BAND_FRAME_MS: f64 = 1.26;
-    const ISLAND_FRAME_MS: f64 = 0.78;
+    const BAND_FRAME_MS: f64 = 1.282;
+    const ISLAND_FRAME_MS: f64 = 1.336;
+    /// Message pumping, the pointer layer and the per-tick bookkeeping: cost that does
+    /// not depend on the two redraw rates.
+    const FIXED_OVERHEAD_PERCENT: f64 = 0.40;
     const BUDGET_PERCENT: f64 = 3.0;
     let band_fps = 1000.0 / f64::from(border_interval_ms(Mode::Active, false) as u32);
     let island_fps = 1000.0 / f64::from(island_interval_ms(Mode::Active, false) as u32);
-    let percent = (band_fps * BAND_FRAME_MS + island_fps * ISLAND_FRAME_MS) / 10.0;
+    let percent =
+        (band_fps * BAND_FRAME_MS + island_fps * ISLAND_FRAME_MS) / 10.0 + FIXED_OVERHEAD_PERCENT;
     assert!(
         percent <= BUDGET_PERCENT,
-        "a steady takeover would spend {percent:.2}% of a core: {band_fps:.1} band fps x {BAND_FRAME_MS} ms + {island_fps:.1} island fps x {ISLAND_FRAME_MS} ms"
+        "a steady takeover would spend {percent:.2}% of a core: {band_fps:.1} band fps x {BAND_FRAME_MS} ms + {island_fps:.1} island fps x {ISLAND_FRAME_MS} ms + {FIXED_OVERHEAD_PERCENT}% fixed"
     );
 }
 /// Frame budgets: the agreed performance level is 1-3% of one core, so the flowing
@@ -366,10 +369,10 @@ fn a_long_running_takeover_stays_inside_the_three_percent_budget() {
 fn frame_budgets_keep_the_slow_cycles_cheap() {
     assert_eq!(
         border_interval_ms(Mode::Active, false),
-        71,
-        "稳态光带 14fps"
+        83,
+        "稳态光带 12fps"
     );
-    assert_eq!(island_interval_ms(Mode::Active, false), 100);
+    assert_eq!(island_interval_ms(Mode::Active, false), 166);
     assert_eq!(pointer_interval_ms(Mode::Active, false, false), 83);
     assert_eq!(border_interval_ms(Mode::Paused, false), 0, "暂停稳态不重绘");
     assert_eq!(

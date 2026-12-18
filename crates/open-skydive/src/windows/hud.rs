@@ -403,13 +403,13 @@ impl Layer {
     }
 
     /// Copy only `dirty` (x, y, w, h) of the canvas into the DIB, in window-local
-    /// pixels, then submit the whole window.
+    /// pixels, then submit the whole window from the DIB origin.
     ///
     /// A steady island repaints only its breathing dot, so copying the entire canvas
-    /// would move the whole window for a few dozen changed pixels. The window itself is
-    /// always submitted at its full geometry, because `UpdateLayeredWindow` redefines
-    /// the window from the position and size it is given. The region is clamped to the
-    /// window, so an out-of-range region can never read past the DIB.
+    /// would move the whole window for a few dozen changed pixels. The window is always
+    /// submitted at its full geometry and from the DIB origin, which is what
+    /// `UpdateLayeredWindow` requires to actually update anything. The region is
+    /// clamped to the window, so an out-of-range region can never read past the DIB.
     fn present_region(
         &mut self,
         canvas: &Canvas,
@@ -419,23 +419,25 @@ impl Layer {
         if canvas.data.len() != full {
             return Err(unavailable("HUD layer size changed under the canvas"));
         }
-        // The window always keeps its full geometry: `UpdateLayeredWindow` redefines the
-        // window from the position and size it is given, so a sub-region would shrink
-        // the island to that region. `dirty` only limits which rows are copied into the
-        // DIB, which leaves the previous frame intact everywhere else.
+        // The window keeps its full geometry and the source starts at the DIB origin;
+        // see `present_geometry` for why both are required. `dirty` only limits which
+        // pixels are copied into the DIB, which leaves the previous frame intact
+        // everywhere else.
         let (point, size, src) = present_geometry(&self.rect, dirty);
-        let (rx, ry) = (src.x, src.y);
-        let (rw, rh) = match dirty {
+        let (rx, ry, rw, rh) = match dirty {
             Some((x, y, w, h)) => {
+                let x0 = x.clamp(0, self.width());
+                let y0 = y.clamp(0, self.height());
                 let x1 = (x + w).clamp(0, self.width());
                 let y1 = (y + h).clamp(0, self.height());
-                ((x1 - rx).max(0), (y1 - ry).max(0))
+                (x0, y0, (x1 - x0).max(0), (y1 - y0).max(0))
             }
-            None => (self.width(), self.height()),
+            None => (0, 0, self.width(), self.height()),
         };
         if rw <= 0 || rh <= 0 {
             return Ok(());
         }
+        let _ = src;
         let stride = self.width() as usize * 4;
         let row = rw as usize * 4;
         let blend = BLENDFUNCTION {
@@ -638,21 +640,18 @@ fn validated_state(current: &HudState, args: &Value, target: &RECT) -> Result<Hu
 
 /// The geometry one present submits to `UpdateLayeredWindow`.
 ///
-/// `UpdateLayeredWindow` is not a partial compositor: it redefines the whole window
-/// from `pptDst` and `psize`. Submitting a sub-region therefore resizes the window
-/// down to that region and everything outside it disappears. The submitted geometry
-/// must always be the full window; `dirty` only says which rows still need copying
-/// into the DIB, which keeps the previous frame everywhere else.
-fn present_geometry(window: &RECT, dirty: Option<(i32, i32, i32, i32)>) -> (POINT, SIZE, POINT) {
-    // Only the origin of the dirty region is needed here; its extent is recomputed by
-    // the caller, which owns the window size it copies rows for.
-    let (rx, ry) = match dirty {
-        Some((x, y, _, _)) => (
-            x.clamp(0, window.right - window.left),
-            y.clamp(0, window.bottom - window.top),
-        ),
-        None => (0, 0),
-    };
+/// Two constraints, both measured on this machine:
+///
+/// 1. `pptDst` and `psize` redefine the whole window, so they must always be the full
+///    window. A dirty-region size here shrinks the window to that region.
+/// 2. The source rectangle is `pptSrc` plus `psize`, and the DIB is exactly the window
+///    size. A source point inside the window therefore makes the source rectangle
+///    overrun the DIB, and `UpdateLayeredWindow` then reports success while updating
+///    nothing at all. The source must start at the DIB origin.
+///
+/// `dirty` only limits which rows the caller copies into the DIB; the previous frame
+/// stays intact everywhere else, so a steady frame still saves the copy.
+fn present_geometry(window: &RECT, _dirty: Option<(i32, i32, i32, i32)>) -> (POINT, SIZE, POINT) {
     (
         POINT {
             x: window.left,
@@ -662,7 +661,7 @@ fn present_geometry(window: &RECT, dirty: Option<(i32, i32, i32, i32)>) -> (POIN
             cx: window.right - window.left,
             cy: window.bottom - window.top,
         },
-        POINT { x: rx, y: ry },
+        POINT { x: 0, y: 0 },
     )
 }
 
@@ -2629,6 +2628,177 @@ mod tests {
         );
     }
 
+    /// A steady present must put its new frame on the window, not merely return Ok.
+    ///
+    /// `UpdateLayeredWindow` reports success even when the source rectangle it is given
+    /// reaches past the DIB, and then it updates nothing at all. The island DIB is the
+    /// size of the window, so a source point inside the window makes the source
+    /// rectangle overrun the DIB and every steady frame silently disappears. That is
+    /// what this test catches: it presents two different frames and reads the window
+    /// back, so a silent no-op cannot pass.
+    ///
+    /// The window is created far off the virtual desktop and never activated, so the
+    /// test cannot disturb what is on a real screen.
+    #[test]
+    fn a_steady_present_puts_its_second_frame_on_the_window() {
+        use ::windows::Win32::Foundation::{COLORREF, POINT, SIZE};
+        use ::windows::Win32::Graphics::Gdi::{
+            BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS,
+            DeleteDC, DeleteObject, GetDC, ReleaseDC, SelectObject,
+        };
+        use ::windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
+        use ::windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use ::windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, RegisterClassExW, SW_SHOWNOACTIVATE, ShowWindow,
+            WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+        };
+        use ::windows::core::PCWSTR;
+
+        // Far outside any display, so nothing can appear on a real screen.
+        const OFFSCREEN: i32 = -20_000;
+        const RED: [u8; 4] = [0, 0, 255, 255];
+        const GREEN: [u8; 4] = [0, 255, 0, 255];
+        const W: i32 = 200;
+        const H: i32 = 100;
+        let (w, h) = (W, H);
+
+        unsafe extern "system" fn probe_proc(
+            hwnd: HWND,
+            msg: u32,
+            w: WPARAM,
+            l: LPARAM,
+        ) -> LRESULT {
+            // SAFETY: forwarding to the default window procedure.
+            unsafe { DefWindowProcW(hwnd, msg, w, l) }
+        }
+
+        let class: Vec<u16> = "SkydiveSteadyPresentProbe\0".encode_utf16().collect();
+        let title: Vec<u16> = "probe\0".encode_utf16().collect();
+        // SAFETY: a private class, window, DC and DIB, all released before returning.
+        unsafe {
+            let instance = GetModuleHandleW(None).expect("module handle");
+            let desc = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                lpfnWndProc: Some(
+                    probe_proc as unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT,
+                ),
+                hInstance: instance.into(),
+                lpszClassName: PCWSTR(class.as_ptr()),
+                ..Default::default()
+            };
+            let _ = RegisterClassExW(&desc);
+            let hwnd = CreateWindowExW(
+                WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                PCWSTR(class.as_ptr()),
+                PCWSTR(title.as_ptr()),
+                WS_POPUP,
+                OFFSCREEN,
+                OFFSCREEN,
+                w,
+                h,
+                HWND::default(),
+                HMENU::default(),
+                instance,
+                None,
+            )
+            .expect("probe window");
+            let screen = GetDC(HWND::default());
+            let memory = CreateCompatibleDC(screen);
+            let mut info = BITMAPINFO::default();
+            info.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+            info.bmiHeader.biWidth = w;
+            info.bmiHeader.biHeight = -h;
+            info.bmiHeader.biPlanes = 1;
+            info.bmiHeader.biBitCount = 32;
+            let mut bits = std::ptr::null_mut();
+            let bitmap = CreateDIBSection(memory, &info, DIB_RGB_COLORS, &mut bits, None, 0)
+                .expect("probe DIB");
+            let previous = SelectObject(memory, bitmap);
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+
+            let fill = |color: [u8; 4]| {
+                let pixels = std::slice::from_raw_parts_mut(bits as *mut u8, (w * h * 4) as usize);
+                for px in pixels.as_chunks_mut::<4>().0 {
+                    px.copy_from_slice(&color);
+                }
+            };
+            let present = |size: SIZE, src: POINT| {
+                let dst = POINT {
+                    x: OFFSCREEN,
+                    y: OFFSCREEN,
+                };
+                let blend = BLENDFUNCTION {
+                    BlendOp: 0,
+                    BlendFlags: 0,
+                    SourceConstantAlpha: 255,
+                    AlphaFormat: 1,
+                };
+                UpdateLayeredWindow(
+                    hwnd,
+                    screen,
+                    Some(&dst),
+                    Some(&size),
+                    memory,
+                    Some(&src),
+                    COLORREF(0),
+                    Some(&blend),
+                    ULW_ALPHA,
+                )
+                .expect("UpdateLayeredWindow must report success");
+            };
+            let centre = || {
+                let dc = CreateCompatibleDC(screen);
+                let mut read = BITMAPINFO::default();
+                read.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+                read.bmiHeader.biWidth = w;
+                read.bmiHeader.biHeight = -h;
+                read.bmiHeader.biPlanes = 1;
+                read.bmiHeader.biBitCount = 32;
+                let mut out = std::ptr::null_mut();
+                let target = CreateDIBSection(dc, &read, DIB_RGB_COLORS, &mut out, None, 0)
+                    .expect("readback DIB");
+                let target_previous = SelectObject(dc, target);
+                assert!(
+                    PrintWindow(hwnd, dc, PRINT_WINDOW_FLAGS(2)).as_bool(),
+                    "PrintWindow must succeed"
+                );
+                let pixels = std::slice::from_raw_parts(out as *const u8, (w * h * 4) as usize);
+                let at = ((h / 2) * w + w / 2) as usize * 4;
+                let px = [pixels[at], pixels[at + 1], pixels[at + 2], pixels[at + 3]];
+                SelectObject(dc, target_previous);
+                let _ = DeleteObject(target);
+                let _ = DeleteDC(dc);
+                px
+            };
+
+            // First frame: a full present, which always works.
+            fill(RED);
+            present(SIZE { cx: w, cy: h }, POINT { x: 0, y: 0 });
+            assert_eq!(centre(), RED, "the first frame must reach the window");
+
+            // Second frame through the geometry the steady path submits. This is the
+            // frame that used to disappear without any error.
+            fill(GREEN);
+            let (dst, size, src) = present_geometry(
+                &rect(OFFSCREEN, OFFSCREEN, OFFSCREEN + w, OFFSCREEN + h),
+                Some((50, 25, 60, 60)),
+            );
+            present(size, src);
+            assert_eq!(
+                centre(),
+                GREEN,
+                "a steady present must reach the window; it silently updated nothing"
+            );
+
+            SelectObject(memory, previous);
+            let _ = DeleteObject(bitmap);
+            let _ = DeleteDC(memory);
+            let _ = ReleaseDC(HWND::default(), screen);
+            let _ = DestroyWindow(hwnd);
+            let _ = dst;
+        }
+    }
+
     /// A present must always submit the whole window, whatever region changed.
     ///
     /// `UpdateLayeredWindow` redefines the window from the position and size it is
@@ -2645,7 +2815,7 @@ mod tests {
             Some((-50, -50, 10, 10)),
             Some((w + 100, h + 100, 20, 20)),
         ] {
-            let (dst, size, _src) = present_geometry(&window, dirty);
+            let (dst, size, src) = present_geometry(&window, dirty);
             assert_eq!(
                 (dst.x, dst.y),
                 (window.left, window.top),
@@ -2656,20 +2826,12 @@ mod tests {
                 (w, h),
                 "the window must keep its full size for {dirty:?}"
             );
+            assert_eq!(
+                (src.x, src.y),
+                (0, 0),
+                "the source must start at the DIB origin for {dirty:?}: the DIB is the window size, so any other source rectangle overruns it"
+            );
         }
-    }
-
-    /// The source point is the dirty region clamped into the window, so a region that
-    /// reaches outside can never read past the DIB.
-    #[test]
-    fn the_dirty_region_is_clamped_into_the_window() {
-        let window = rect(0, 0, 100, 50);
-        let (_, _, src) = present_geometry(&window, Some((90, 40, 40, 40)));
-        assert_eq!((src.x, src.y), (90, 40));
-        let (_, _, src) = present_geometry(&window, Some((-10, -10, 5, 5)));
-        assert_eq!((src.x, src.y), (0, 0));
-        let (_, _, src) = present_geometry(&window, None);
-        assert_eq!((src.x, src.y), (0, 0));
     }
     /// The band layers disappear once the band has fully retreated.
     #[test]
