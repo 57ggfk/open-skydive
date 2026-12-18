@@ -227,6 +227,7 @@ impl Daemon {
         match crate::windows::WindowsPlatform::new_with_takeover(
             gate.clone(),
             self.takeover.state(),
+            self.takeover.target(),
         ) {
             Ok(p) => {
                 self.native = Some(p);
@@ -302,6 +303,7 @@ impl Daemon {
                         match crate::windows::WindowsPlatform::new_with_takeover(
                             gate.clone(),
                             self.takeover.state(),
+                            self.takeover.target(),
                         ) {
                             Ok(p) => {
                                 self.native = Some(p);

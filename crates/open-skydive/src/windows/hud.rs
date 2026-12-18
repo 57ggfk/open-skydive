@@ -80,23 +80,28 @@ pub struct RuntimeHud {
 }
 impl RuntimeHud {
     pub fn create(gate: Gate) -> Result<Self> {
-        Self::create_with_takeover(gate, crate::takeover::TakeoverState::Idle)
+        Self::create_with_takeover(gate, crate::takeover::TakeoverState::Idle, None)
     }
 
-    /// Create the HUD with the agent's takeover state already known.
+    /// Create the HUD with the agent's takeover state and target already known.
     ///
     /// A HUD that starts without the takeover state draws the session's own state,
     /// which would revive an effect the agent already ended. The state therefore has
     /// to be known before the first frame is drawn, not pushed afterwards.
+    ///
+    /// The target display is known for the same reason: a HUD that starts on the
+    /// wrong display paints its band on every display until it is told otherwise.
     pub fn create_with_takeover(
         gate: Gate,
         takeover: crate::takeover::TakeoverState,
+        target: Option<&str>,
     ) -> Result<Self> {
         let (tx, rx) = mpsc::channel();
         let (ready_tx, ready_rx) = mpsc::channel();
+        let target = target.map(str::to_owned);
         let thread = std::thread::Builder::new()
             .name("skydive-runtime-hud".into())
-            .spawn(move || run(gate, rx, ready_tx, takeover))
+            .spawn(move || run(gate, rx, ready_tx, takeover, target.as_deref()))
             .map_err(|e| unavailable(e.to_string()))?;
         match ready_rx.recv_timeout(Duration::from_secs(5)) {
             Ok(Ok(())) => Ok(Self {
@@ -1194,14 +1199,32 @@ struct View {
 }
 
 impl View {
-    fn create(takeover: crate::takeover::TakeoverState) -> Result<Self> {
+    fn create(takeover: crate::takeover::TakeoverState, target: Option<&str>) -> Result<Self> {
         super::display::set_per_monitor_v2()?;
         let displays = super::display::enumerate()?;
-        let primary = displays.iter().find(|d| d.primary).unwrap_or(&displays[0]);
+        // The effect belongs to exactly one display. When the agent has named one,
+        // that is the display the HUD starts on; otherwise the primary display is
+        // the target until the agent says otherwise.
+        let chosen = target
+            .and_then(|id| displays.iter().find(|d| d.id() == id))
+            .or_else(|| displays.iter().find(|d| d.primary))
+            .unwrap_or(&displays[0]);
+        Self::create_for_target(takeover, chosen.physical, chosen.dpi_scale as f32)
+    }
+
+    /// Build the view for one target display.
+    ///
+    /// Only the target display gets band layers, so another display has none at
+    /// all and cannot show a frame of the effect.
+    fn create_for_target(
+        takeover: crate::takeover::TakeoverState,
+        target: RECT,
+        dpi_scale: f32,
+    ) -> Result<Self> {
         let mut strips = Vec::new();
         let mut rings = Vec::new();
-        for display in &displays {
-            let r = display.physical;
+        {
+            let r = target;
             rings.push(Ring::new(r));
             for (edge, area) in strip_areas(&r) {
                 let (w, h) = (
@@ -1213,12 +1236,12 @@ impl View {
                     canvas: Canvas::new(w, h),
                     edge,
                     display: r,
-                    corners: corner_cells(&r, (area.left, area.top), w, h),
+                    corners: corner_cells(&area, (area.left, area.top), w, h),
                 });
             }
         }
-        let layout = Layout::new(primary.dpi_scale as f32);
-        let island_area = island_rect(&primary.physical, &layout);
+        let layout = Layout::new(dpi_scale);
+        let island_area = island_rect(&target, &layout);
         let shadow = Layer::new(island_area, false)?;
         let island = Layer::new(island_area, true)?;
         let pointer = Layer::new(rect(0, 0, POINTER_SIZE as i32, POINTER_SIZE as i32), false)?;
@@ -1245,7 +1268,7 @@ impl View {
             base_key: None,
             pointer,
             pointer_canvas: Canvas::new(POINTER_SIZE, POINTER_SIZE),
-            target_display: primary.physical,
+            target_display: target,
             takeover,
             layout,
             text: TextRenderer::new(),
@@ -1506,6 +1529,12 @@ impl View {
         let key = pose_key(&self.pose);
         let now_ms = super::mono_ms();
         for ring in self.rings.iter_mut() {
+            // Only the target display is ever painted. A ring that belongs to another
+            // display must never reach the screen, not even for one frame: the effect
+            // belongs to exactly one display.
+            if ring.display != self.target_display {
+                continue;
+            }
             ring.ensure(key, &self.pose);
             let offset = flow_offset(now_ms, ring.perimeter as i64);
             let display = ring.display;
@@ -2117,9 +2146,10 @@ fn run(
     rx: Receiver<Command>,
     ready: Sender<Result<()>>,
     takeover: crate::takeover::TakeoverState,
+    target: Option<&str>,
 ) {
     UI_GATE.with(|slot| *slot.borrow_mut() = Some(gate.clone()));
-    let mut view = match View::create(takeover) {
+    let mut view = match View::create(takeover, target) {
         Ok(view) => view,
         Err(e) => {
             let _ = ready.send(Err(e));
@@ -2626,6 +2656,76 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A HUD that starts with the takeover already running must paint on its target
+    /// display only, from its very first frame.
+    ///
+    /// This is the runtime case a pure geometry test cannot see. The view holds real
+    /// windows and runs its real draw path, and the windows that end up on screen
+    /// are read back from the running view.
+    ///
+    /// The view is given a band on a second display as well, the way it used to
+    /// build one for every attached display, and the draw path must leave that
+    /// band on the other display. Before the fix every band was presented, so the
+    /// effect reached the other screen until the first target switch arrived.
+    #[test]
+    fn a_running_hud_paints_only_its_target_display() {
+        let target = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        let other = RECT {
+            left: 1920,
+            top: 0,
+            right: 3840,
+            bottom: 1080,
+        };
+        let mut view = View::create_for_target(crate::takeover::TakeoverState::Active, target, 1.0)
+            .expect("the view must start");
+        // A band on the other display, as if the view had built one for every
+        // attached display.
+        view.rings.push(Ring::new(other));
+        for (edge, area) in strip_areas(&other) {
+            let (w, h) = (
+                (area.right - area.left) as usize,
+                (area.bottom - area.top) as usize,
+            );
+            view.strips.push(Strip {
+                layer: Layer::new(area, false).expect("the band must be created"),
+                canvas: Canvas::new(w, h),
+                edge,
+                display: other,
+                corners: corner_cells(&area, (area.left, area.top), w, h),
+            });
+        }
+        let gate = Gate::new();
+        gate.enable_agent_drive();
+        // Run the real draw path: it paints on its own tick.
+        let now = std::time::Instant::now();
+        for step in 0..8 {
+            view.draw(&gate, now + Duration::from_millis(step * 40), true)
+                .expect("the view must draw");
+        }
+        // The band of the other display must never have been put on screen.
+        for strip in view.strips.iter().filter(|s| s.display == other) {
+            assert!(
+                !strip.layer.shown,
+                "a band of a non-target display was put on screen"
+            );
+        }
+        // The target display keeps its four bands.
+        assert_eq!(
+            view.strips.iter().filter(|s| s.display == target).count(),
+            4,
+            "the target display must carry all four of its bands"
+        );
+        assert_eq!(
+            view.target_display, target,
+            "the hud must run on the display the agent named"
+        );
     }
 
     /// Switching target moves the whole effect: the strips of the old display are no
