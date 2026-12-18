@@ -2255,6 +2255,50 @@ mod tests {
         }
     }
 
+    /// The pause sign must be painted as two separate strokes.
+    ///
+    /// The rendered pixels are read back from the canvas: the button row must hold
+    /// exactly two ink runs with a gap of clear pixels between them. A single run
+    /// would mean the two bars merged into one thick line.
+    #[test]
+    fn the_pause_sign_is_painted_as_two_separate_strokes() {
+        for scale in [1.0_f32, 1.25, 1.5, 2.0] {
+            let layout = Layout::new(scale);
+            let transform = Transform::identity();
+            let canvas = painted_island(&layout, &transform, Mode::Active);
+            let cx = layout.pause.cx.round() as usize;
+            let row = layout.pause.cy.round() as usize;
+            // Sample the middle of the sign, where both bars are present.
+            let icon = crate::visual::pause_icon(scale);
+            let [left, right] = icon.offsets();
+            let bar_left = (cx as i32 + left) as usize;
+            let bar_right = (cx as i32 + right + icon.bar - 1) as usize;
+            let background = canvas.pixel(bar_left.saturating_sub(6), row);
+            // Count the ink runs between the two bar edges.
+            let mut runs = 0;
+            let mut previous_ink = false;
+            for x in bar_left..=bar_right {
+                let ink = differs_from(background, canvas.pixel(x, row));
+                if ink && !previous_ink {
+                    runs += 1;
+                }
+                previous_ink = ink;
+            }
+            assert_eq!(
+                runs, 2,
+                "at scale {scale} the pause sign must be two strokes, found {runs}"
+            );
+            // The clear pixels between them are real: the gap is not painted.
+            let gap_start = bar_left + icon.bar as usize;
+            for x in gap_start..(gap_start + icon.clear_gap as usize) {
+                assert!(
+                    !differs_from(background, canvas.pixel(x, row)),
+                    "at scale {scale} the gap pixel {x} must stay clear"
+                );
+            }
+        }
+    }
+
     /// The painted button edge and the hit area must be the same pixels: every
     /// painted button pixel hits, the first pixel past the painted edge misses.
     #[test]

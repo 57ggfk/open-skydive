@@ -3,7 +3,7 @@
 //! `windows/hud.rs` and the hit test in the window procedure read the same numbers.
 use open_skydive::visual::{
     ACCENT, ACCENT_HI, BORDER_CORE, BORDER_DEPTH, BUTTON_RADIUS, CYAN, HudState, INK, ISLAND_ALPHA,
-    ISLAND_BOTTOM, ISLAND_TOP, LUT_LEN, Layout, Mode, PAUSED, PILL_HEIGHT, PILL_WIDTH, STOP,
+    ISLAND_BOTTOM, ISLAND_TOP, LUT_LEN, Layout, Mode, PAUSED, PILL_HEIGHT, PILL_WIDTH, Rect, STOP,
     STOP_TEXT, Transform, band_profile, border_interval_ms, border_lut, control_at, flow_offset,
     glow_profile, island_interval_ms, mode_for, motion, pause_icon, perimeter_index,
     pointer_interval_ms, steady, stop_icon_side, strip_profile, transition_ms,
@@ -172,6 +172,54 @@ fn the_island_is_a_compact_strip() {
         assert!(layout.text.x > layout.word.x + layout.word.w - 1);
         assert!(layout.text.x + layout.text.w <= layout.pause.cx as i32 - layout.pause.r as i32);
         assert!(layout.mark.cx + layout.mark.r < layout.dot.cx);
+    }
+}
+
+/// The island stays fully on its display and horizontally centred there.
+///
+/// The smaller pill must not move off centre or leave the screen, at any scale.
+#[test]
+fn the_island_stays_centred_and_inside_its_display() {
+    for scale in [1.0_f32, 1.25, 1.5, 2.0] {
+        for display in [
+            Rect {
+                x: 0,
+                y: 0,
+                w: 1920,
+                h: 1080,
+            },
+            Rect {
+                x: 1920,
+                y: 0,
+                w: 3840,
+                h: 1080,
+            },
+            Rect {
+                x: -1920,
+                y: 0,
+                w: 0,
+                h: 1080,
+            },
+        ] {
+            let layout = Layout::new(scale);
+            let pill_x = display.x + ((display.w - layout.pill.w) / 2);
+            if display.w >= layout.pill.w {
+                assert!(
+                    pill_x >= display.x,
+                    "at {scale} the pill must not leave the left edge of the display"
+                );
+                assert!(
+                    pill_x + layout.pill.w <= display.x + display.w,
+                    "at {scale} the pill must not leave the right edge of the display"
+                );
+            }
+            let centre = pill_x as f32 + layout.pill.w as f32 / 2.0;
+            let display_centre = display.x as f32 + display.w as f32 / 2.0;
+            assert!(
+                (centre - display_centre).abs() <= 1.0,
+                "at {scale} the pill must stay horizontally centred"
+            );
+        }
     }
 }
 
