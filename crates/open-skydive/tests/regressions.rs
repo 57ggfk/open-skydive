@@ -45,10 +45,20 @@ fn screen_grab_schema_requires_sid() {
         "screen_grab must declare the sid property"
     );
 
-    // The same contract holds for every session-scoped tool; only the two
-    // session-independent tools may omit sid.
+    // The same contract holds for every session-scoped tool; only the
+    // session-independent tools may omit sid. The takeover tools are session-independent
+    // on purpose: a takeover outlives any single session, so it must be drivable, and
+    // above all endable, when no session is open.
     for tool in &tools {
-        if tool.name == "session_open" || tool.name == "path_capabilities" {
+        if matches!(
+            tool.name.as_str(),
+            "session_open"
+                | "path_capabilities"
+                | "display_list"
+                | "takeover_control"
+                | "takeover_target"
+                | "takeover_status"
+        ) {
             continue;
         }
         let required = tool.input_schema["required"]

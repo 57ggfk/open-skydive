@@ -51,8 +51,13 @@ pub const LUT_LEN: usize = 4096;
 pub const FLOW_SPEED: i64 = 32;
 
 /// Island pill size at 100% DPI.
-pub const PILL_WIDTH: f32 = 650.0;
-pub const PILL_HEIGHT: f32 = 68.0;
+///
+/// The island is a compact status strip, not a banner: it holds the state mark, the
+/// state word, the agent's own text and the two control buttons, and nothing else.
+pub const PILL_WIDTH: f32 = 480.0;
+pub const PILL_HEIGHT: f32 = 56.0;
+/// Radius of the two control buttons at 100% DPI.
+pub const BUTTON_RADIUS: f32 = 17.0;
 /// Transparent margin around the pill: room for the shadow and for transitions.
 pub const ISLAND_MARGIN: f32 = 36.0;
 
@@ -392,11 +397,11 @@ impl Layout {
             h: ph,
         };
         let cy = pill.y as f32 + ph as f32 / 2.0;
-        let r = 23.0 * s;
-        let stop_cx = pill.x as f32 + pw as f32 - 12.0 * s - r;
-        let pause_cx = stop_cx - 2.0 * r - 8.0 * s;
-        let text_x = pill.x + (160.0 * s).round() as i32;
-        let text_right = (pause_cx - r - 14.0 * s).floor() as i32;
+        let r = BUTTON_RADIUS * s;
+        let stop_cx = pill.x as f32 + pw as f32 - 11.0 * s - r;
+        let pause_cx = stop_cx - 2.0 * r - 7.0 * s;
+        let text_x = pill.x + (136.0 * s).round() as i32;
+        let text_right = (pause_cx - r - 12.0 * s).floor() as i32;
         Self {
             scale: s,
             window: Rect {
@@ -408,26 +413,26 @@ impl Layout {
             pill,
             radius: ph as f32 / 2.0,
             mark: Circle {
-                cx: pill.x as f32 + 28.0 * s,
+                cx: pill.x as f32 + 24.0 * s,
                 cy,
-                r: 8.0 * s,
+                r: 7.0 * s,
             },
             dot: Circle {
-                cx: pill.x as f32 + 54.5 * s,
+                cx: pill.x as f32 + 47.0 * s,
                 cy,
-                r: 4.5 * s,
+                r: 4.0 * s,
             },
             word: Rect {
-                x: pill.x + (64.0 * s).round() as i32,
-                y: pill.y + ((ph as f32 - 20.0 * s) / 2.0).round() as i32,
-                w: (92.0 * s).round() as i32,
-                h: (20.0 * s).round() as i32,
+                x: pill.x + (56.0 * s).round() as i32,
+                y: pill.y + ((ph as f32 - 18.0 * s) / 2.0).round() as i32,
+                w: (78.0 * s).round() as i32,
+                h: (18.0 * s).round() as i32,
             },
             text: Rect {
                 x: text_x,
-                y: pill.y + ((ph as f32 - 24.0 * s) / 2.0).round() as i32,
+                y: pill.y + ((ph as f32 - 22.0 * s) / 2.0).round() as i32,
                 w: (text_right - text_x).max(8),
-                h: (24.0 * s).round() as i32,
+                h: (22.0 * s).round() as i32,
             },
             pause: Circle {
                 cx: pause_cx,
@@ -521,6 +526,48 @@ pub fn control_at(layout: &Layout, transform: &Transform, x: i32, y: i32) -> Opt
         }
     }
     None
+}
+
+/// The geometry of the pause sign: two bars of `bar` pixels, `tall` pixels high,
+/// separated by `clear_gap` clear pixels.
+///
+/// The clear gap is the whole point: two bars that touch read as one thick line,
+/// so the gap is kept wide enough that they stay two bars at every scale.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PauseIcon {
+    pub bar: i32,
+    pub tall: i32,
+    /// The clear pixels between the two bars.
+    pub clear_gap: i32,
+}
+
+impl PauseIcon {
+    /// The left edge of each bar, relative to the button centre.
+    ///
+    /// The offsets are derived from the clear gap, so the two bars are always
+    /// exactly `clear_gap` pixels apart and never overlap, however the total
+    /// width rounds at a given scale.
+    pub fn offsets(&self) -> [i32; 2] {
+        let total = 2 * self.bar + self.clear_gap;
+        let left = -(total / 2);
+        [left, left + self.bar + self.clear_gap]
+    }
+}
+
+/// The pause sign at a given scale.
+pub fn pause_icon(scale: f32) -> PauseIcon {
+    let s = scale.clamp(0.5, 4.0);
+    PauseIcon {
+        bar: (3.5 * s).round().max(2.0) as i32,
+        tall: (15.0 * s).round().max(5.0) as i32,
+        clear_gap: (4.0 * s).round().max(2.0) as i32,
+    }
+}
+
+/// The stop sign at a given scale: a square of `side` pixels.
+pub fn stop_icon_side(scale: f32) -> i32 {
+    let s = scale.clamp(0.5, 4.0);
+    (9.0 * s).round().max(4.0) as i32
 }
 
 /// True when the point falls inside the painted pill, so the island keeps the click.
@@ -658,27 +705,38 @@ pub fn flow_offset(now_ms: u64, perimeter: i64) -> i64 {
 
 /// Redraw interval of the border in milliseconds; 0 means the state is static.
 ///
-/// The steady flow runs at 24 fps rather than 30: measured on this machine, the four
-/// layered-window presents of one band frame cost about 0.8 ms, so 30 fps alone would
-/// spend 2.5% of a core on the band and push the whole HUD past the 1-3% budget. A
-/// transition still runs at 30 fps, because that is where the motion is fastest.
+/// The steady flow runs at 12 fps rather than 24. Measured on this machine with every
+/// frame actually reaching the screen, one band frame costs about 1.28 ms including its
+/// four layered-window presents, so 24 fps spent about 3% of a core on the band alone
+/// and pushed a takeover that stays up for minutes past the 1-3% budget. A transition
+/// still runs at 30 fps, because that is where the motion is fastest and it lasts under
+/// a second.
+///
+/// This is a deliberate downgrade of steady-state smoothness for cost: the flow is
+/// slower, the colours and the geometry are unchanged.
 pub fn border_interval_ms(mode: Mode, transitioning: bool) -> u64 {
     if transitioning {
         return 33;
     }
     match mode {
-        Mode::Active | Mode::Preview => 42,
+        Mode::Active | Mode::Preview => 83,
         _ => 0,
     }
 }
 
 /// Redraw interval of the island in milliseconds; 0 means the state is static.
+///
+/// The steady breathing cycle runs at 6 fps. Measured with every frame actually
+/// reaching the screen, one island frame costs about 1.19 ms on the 125% display, so
+/// 10 fps alone spent 1.2% of a core and pushed a long-running takeover past the 1-3%
+/// budget. The breathing pulse has a 1.6 s period, so six frames per cycle still reads
+/// as a pulse; the aurora band, which carries the fast motion, keeps its own rate.
 pub fn island_interval_ms(mode: Mode, transitioning: bool) -> u64 {
     if transitioning {
         return 33;
     }
     match mode {
-        Mode::Active | Mode::Preview => 66,
+        Mode::Active | Mode::Preview => 166,
         _ => 0,
     }
 }
@@ -689,7 +747,7 @@ pub fn pointer_interval_ms(mode: Mode, transitioning: bool, moving: bool) -> u64
         return 33;
     }
     match mode {
-        Mode::Active | Mode::Preview => 66,
+        Mode::Active | Mode::Preview => 83,
         _ => 0,
     }
 }

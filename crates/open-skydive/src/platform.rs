@@ -11,6 +11,10 @@ pub struct DisplayInfo {
     pub physical_height: u32,
     pub dpi_scale: f64,
     pub primary: bool,
+    /// Top-left corner of this display on the virtual desktop, in physical pixels.
+    /// A display left of or above the primary one has a negative origin.
+    pub physical_x: i32,
+    pub physical_y: i32,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct A11yNode {

@@ -263,6 +263,29 @@ fn reachable_codes() -> Vec<(String, &'static [&'static str])> {
             &["E_PLATFORM_UNSUPPORTED", "E_PATH_UNAVAILABLE"],
         ],
     );
+    add(
+        "takeover_control",
+        &[&[
+            "E_INVALID_REQUEST",
+            "E_PLATFORM_UNSUPPORTED",
+            "E_PATH_UNAVAILABLE",
+            "E_TARGET_NOT_FOUND",
+        ]],
+    );
+    add(
+        "takeover_target",
+        &[&[
+            "E_INVALID_REQUEST",
+            "E_PLATFORM_UNSUPPORTED",
+            "E_PATH_UNAVAILABLE",
+            "E_TARGET_NOT_FOUND",
+        ]],
+    );
+    add("takeover_status", &[&["E_INVALID_REQUEST"]]);
+    add(
+        "display_list",
+        &[&["E_PLATFORM_UNSUPPORTED", "E_PATH_UNAVAILABLE"]],
+    );
 
     out.into_iter()
         .map(|(name, codes)| {
@@ -275,7 +298,11 @@ fn reachable_codes() -> Vec<(String, &'static [&'static str])> {
 #[test]
 fn every_tool_has_seven_ordered_non_empty_sections() {
     let tools = open_skydive::tools::all();
-    assert_eq!(tools.len(), 16, "M0 exposes exactly sixteen tools");
+    assert_eq!(
+        tools.len(),
+        20,
+        "the sixteen M0 tools plus takeover_control, takeover_target, takeover_status and display_list"
+    );
     for tool in &tools {
         let mut at = 0;
         for heading in HEADINGS {

@@ -276,6 +276,60 @@ pub fn all() -> Vec<ToolDef> {
     v.push(def("session_visual_update", "Update the runtime HUD text and optional AI pointer/click marker.", "- Show a concise description of current automation work.", "- Do not put secrets or typed input in the HUD.", "Local layered-window update.", "Metadata only; this tool does not change user input.", "E_NOT_AUTHORIZED, E_INVALID_REQUEST, E_PLATFORM_UNSUPPORTED, E_PATH_UNAVAILABLE.", "Text up to 256 characters; pointerX and pointerY must be supplied together in physical screen pixels.", "An open native session.", object(json!({"sid":{"type":"string"},"text":{"type":"string","maxLength":256},"pointerX":{"type":"integer"},"pointerY":{"type":"integer"},"click":{"type":"boolean"}}), &["sid"])));
     v.push(def("session_configure", "Declare the conversation policy for this session and record confirmations the agent already obtained from the user. The session is drive-capable from session_open; this tool only records what was agreed.", "- Record what the user agreed to in the conversation.", "- To pause, resume or terminate -> use session_control.", "Local state update.", "Metadata only; do not include credentials or input text.", "E_NOT_AUTHORIZED, E_INVALID_REQUEST.", "At most 128 bounded records per session.", "An open session.", object(json!({"sid":{"type":"string"},"sessionMode":{"type":"string","enum":["unattended","key_steps"]},"userConfirmation":{"type":"object","properties":{"scope":{"type":"string","minLength":1,"maxLength":1024},"confirmed":{"type":"boolean"}},"required":["scope","confirmed"],"additionalProperties":false}}), &["sid"])));
     v.push(def("session_control", "Pause, resume or irreversibly terminate the current session and revoke pending leases.", "- Stop automation, or resume after a pause, from the agent side.", "- To inspect only, use session_status.", "Local state transition.", "Metadata only.", "E_NOT_AUTHORIZED, E_INVALID_REQUEST, E_INJECT_FAILED.", "Terminate cannot be resumed; close and open a new session. A paused session resumes with action=resume, or by clicking the button on the status island. The epoch advances on every transition, so leases signed earlier are invalid.", "An open session.", object(json!({"sid":{"type":"string"},"action":{"type":"string","enum":["pause","resume","terminate"]}}), &["sid","action"])));
+    v.push(def(
+        "takeover_control",
+        "Start, pause, resume or end the takeover effect the user sees. The effect is the on-screen sign that this agent is operating the machine: the aurora band, the status island and the AI pointer. Once started it stays on screen by itself, across every tool call and every turn of yours, until you end it or a human stops the session. No single step ever takes it down.",
+        "- You are about to begin a piece of work on this machine and want the user to see it from the first moment: call start before your first action, then leave it running.\n- The work is done, or you are about to hand control back: call end.\n- You need the user to act, or you are waiting on something outside your control and do not want the effect to keep claiming the screen: call pause, and resume when you continue.",
+        "- You only want to change the island text or the AI pointer position: use session_visual_update; it does not start or end a takeover.\n- You want to stop driving the machine itself: use session_control; it governs the session, not the effect.",
+        "Local state transition; the effect is already visible one transition later.",
+        "Metadata only; no frame pixels and no input text.",
+        "E_INVALID_REQUEST, E_PLATFORM_UNSUPPORTED, E_PATH_UNAVAILABLE, E_TARGET_NOT_FOUND.",
+        "No automatic timeout: the effect never ends on its own, not after a quiet period and not when an action finishes. Closing a session does not take it down either, because a job spans many sessions. Only your own end, a human pressing pause or terminate on the island, or session_control(terminate) takes it down. pause is only legal while running; resume only while paused; end only while the effect is on screen. An ended takeover may be started again. displayId defaults to the primary display and must name an attached display.",
+        "A native adapter that initialized. No session is required: the takeover outlives any single session, so it can be ended when no session is open.",
+        object(
+            json!({"action":{"type":"string","enum":["start","pause","resume","end"],"description":"start shows the effect and keeps it on screen; pause suspends it; resume continues a paused takeover; end takes it off the screen."},"displayId":{"type":"string","description":"Display to show the effect on when action is start. Defaults to the primary display; take the token from display_list."}}),
+            &["action"],
+        ),
+    ));
+    v.push(def(
+        "takeover_target",
+        "Move the running takeover effect to another display. The effect follows the display the agent is actually working on: the old display is cleared in the same call and the new one receives the band, the island and the pointer, so two displays never carry it at once.",
+        "- You are about to work on a different display than the one the takeover currently marks: switch first, then act.\n- The user asks you to move the effect, or the window you must operate sits on another screen.",
+        "- No takeover is running yet: start one with takeover_control(action=start).\n- You want to find out which displays exist: use display_list.",
+        "Local state transition; the move is immediate.",
+        "Metadata only.",
+        "E_INVALID_REQUEST, E_PLATFORM_UNSUPPORTED, E_PATH_UNAVAILABLE, E_TARGET_NOT_FOUND.",
+        "The displayId must name an attached display, taken from display_list; an unknown id is refused and the effect stays where it was. A running or paused takeover keeps its own state across the switch. The AI pointer is dropped on a switch, so send session_visual_update again for the new display; pointerX and pointerY are physical screen pixels and must lie on the new target display. screen_click keeps its own displayId and is not affected by this tool.",
+        "A native adapter that initialized and a running takeover. No session is required.",
+        object(
+            json!({"displayId":{"type":"string","description":"Display token from display_list."}}),
+            &["displayId"],
+        ),
+    ));
+    v.push(def(
+        "takeover_status",
+        "Report the takeover effect's own state and the display it is drawn on. The takeover is independent of any session: it stays up while the agent opens and closes sessions, so this answers it without one.",
+        "- You need to know whether the takeover effect is still on screen, or which display carries it, before deciding to pause, resume, switch or end it.\n- You closed your session and still need to know what the effect is doing.",
+        "- You want the session state instead -> use session_status.\n- You want to change the takeover -> use takeover_control or takeover_target.",
+        "Local state lookup.",
+        "Metadata only.",
+        "E_INVALID_REQUEST.",
+        "Reports the takeover alone; it says nothing about whether the agent may drive the machine, which is session_status. The effect outlives any single session, so this works with no session open.",
+        "None.",
+        object(json!({}), &[]),
+    ));
+    v.push(def(
+        "display_list",
+        "Report every attached display with its identifier, physical and logical size, scale, primary flag and its position on the virtual desktop. Facts only, measured on this machine.",
+        "- You need to choose which display to drive, or which display to show the takeover effect on.\n- A click or a pointer position did not land where you expected and you need the display origin and scale to reason about it.",
+        "- You want a recommendation of which display to use: this tool reports facts and never recommends.\n- You only need the effect moved: use takeover_target.",
+        "Local enumeration; fast.",
+        "Metadata only; no frame pixels.",
+        "E_PLATFORM_UNSUPPORTED, E_PATH_UNAVAILABLE.",
+        "physical_x and physical_y are the display origin on the virtual desktop in physical pixels, so a display left of or above the primary one is negative, and a gap between two displays belongs to neither. Coordinates sent to screen_click are frame pixels bound to a frame; coordinates sent to session_visual_update are physical screen pixels.",
+        "A native adapter that initialized; no session is required.",
+        object(json!({}), &[]),
+    ));
     // Ensure descriptions only advertise codes implemented by the shared enum.
     let valid: Vec<&str> = ErrorCode::ALL.iter().map(|c| c.as_str()).collect();
     for tool in &v {
