@@ -2579,6 +2579,55 @@ mod tests {
         }
     }
 
+    /// Only the target display carries any part of the effect.
+    ///
+    /// Every layer the takeover paints is counted per display: the four band
+    /// strips and the island pill. A non-target display must have none of them,
+    /// so the effect can never appear on two screens at once.
+    #[test]
+    fn only_the_target_display_carries_the_effect() {
+        let displays = [
+            rect(0, 0, 1920, 1080),
+            rect(1920, 0, 3840, 1080),
+            rect(3840, 0, 5760, 1080),
+        ];
+        for target_index in 0..displays.len() {
+            let target = displays[target_index];
+            let layout = Layout::new(1.25);
+            let strips: Vec<RECT> = target_strips(&target).iter().map(|(_, r)| *r).collect();
+            let island = island_rect(&target, &layout);
+            let pill = rect(
+                island.left + layout.pill.x,
+                island.top + layout.pill.y,
+                island.left + layout.pill.x + layout.pill.w,
+                island.top + layout.pill.y + layout.pill.h,
+            );
+            for (index, display) in displays.iter().enumerate() {
+                let overlaps = |area: &RECT| {
+                    area.left < display.right
+                        && area.right > display.left
+                        && area.top < display.bottom
+                        && area.bottom > display.top
+                };
+                let strip_count = strips.iter().filter(|s| overlaps(s)).count();
+                let island_count = usize::from(overlaps(&pill));
+                if index == target_index {
+                    assert_eq!(
+                        strip_count, 4,
+                        "the target display must carry all four band strips"
+                    );
+                    assert_eq!(island_count, 1, "the target display must carry the island");
+                } else {
+                    assert_eq!(
+                        strip_count, 0,
+                        "a non-target display must carry no band strip"
+                    );
+                    assert_eq!(island_count, 0, "a non-target display must carry no island");
+                }
+            }
+        }
+    }
+
     /// Switching target moves the whole effect: the strips of the old display are no
     /// longer drawn at all, and the new display gets all four of its own.
     #[test]
