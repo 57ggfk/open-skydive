@@ -658,16 +658,20 @@ pub fn flow_offset(now_ms: u64, perimeter: i64) -> i64 {
 
 /// Redraw interval of the border in milliseconds; 0 means the state is static.
 ///
-/// The steady flow runs at 24 fps rather than 30: measured on this machine, the four
-/// layered-window presents of one band frame cost about 0.8 ms, so 30 fps alone would
-/// spend 2.5% of a core on the band and push the whole HUD past the 1-3% budget. A
-/// transition still runs at 30 fps, because that is where the motion is fastest.
+/// The steady flow runs at 14 fps rather than 24. Measured on this machine one band
+/// frame costs about 1.26 ms including its four layered-window presents, so 24 fps
+/// spent about 3% of a core on the band alone and pushed a takeover that stays up for
+/// minutes past the 1-3% budget. A transition still runs at 30 fps, because that is
+/// where the motion is fastest and it lasts under a second.
+///
+/// This is a deliberate downgrade of steady-state smoothness for cost: the flow is
+/// slower, the colours and the geometry are unchanged.
 pub fn border_interval_ms(mode: Mode, transitioning: bool) -> u64 {
     if transitioning {
         return 33;
     }
     match mode {
-        Mode::Active | Mode::Preview => 42,
+        Mode::Active | Mode::Preview => 71,
         _ => 0,
     }
 }
@@ -678,7 +682,7 @@ pub fn island_interval_ms(mode: Mode, transitioning: bool) -> u64 {
         return 33;
     }
     match mode {
-        Mode::Active | Mode::Preview => 66,
+        Mode::Active | Mode::Preview => 100,
         _ => 0,
     }
 }
@@ -689,7 +693,7 @@ pub fn pointer_interval_ms(mode: Mode, transitioning: bool, moving: bool) -> u64
         return 33;
     }
     match mode {
-        Mode::Active | Mode::Preview => 66,
+        Mode::Active | Mode::Preview => 83,
         _ => 0,
     }
 }

@@ -45,10 +45,13 @@ fn screen_grab_schema_requires_sid() {
         "screen_grab must declare the sid property"
     );
 
-    // The same contract holds for every session-scoped tool; only the two
+    // The same contract holds for every session-scoped tool; only the
     // session-independent tools may omit sid.
     for tool in &tools {
-        if tool.name == "session_open" || tool.name == "path_capabilities" {
+        if matches!(
+            tool.name.as_str(),
+            "session_open" | "path_capabilities" | "display_list"
+        ) {
             continue;
         }
         let required = tool.input_schema["required"]
