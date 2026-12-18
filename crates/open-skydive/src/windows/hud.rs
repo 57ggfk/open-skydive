@@ -80,11 +80,28 @@ pub struct RuntimeHud {
 }
 impl RuntimeHud {
     pub fn create(gate: Gate) -> Result<Self> {
+        Self::create_with_takeover(gate, crate::takeover::TakeoverState::Idle, None)
+    }
+
+    /// Create the HUD with the agent's takeover state and target already known.
+    ///
+    /// A HUD that starts without the takeover state draws the session's own state,
+    /// which would revive an effect the agent already ended. The state therefore has
+    /// to be known before the first frame is drawn, not pushed afterwards.
+    ///
+    /// The target display is known for the same reason: a HUD that starts on the
+    /// wrong display paints its band on every display until it is told otherwise.
+    pub fn create_with_takeover(
+        gate: Gate,
+        takeover: crate::takeover::TakeoverState,
+        target: Option<&str>,
+    ) -> Result<Self> {
         let (tx, rx) = mpsc::channel();
         let (ready_tx, ready_rx) = mpsc::channel();
+        let target = target.map(str::to_owned);
         let thread = std::thread::Builder::new()
             .name("skydive-runtime-hud".into())
-            .spawn(move || run(gate, rx, ready_tx))
+            .spawn(move || run(gate, rx, ready_tx, takeover, target.as_deref()))
             .map_err(|e| unavailable(e.to_string()))?;
         match ready_rx.recv_timeout(Duration::from_secs(5)) {
             Ok(Ok(())) => Ok(Self {
@@ -1020,6 +1037,21 @@ fn corner_cells(
     cells
 }
 
+/// The corner cells of one strip on `display`.
+///
+/// The corners are measured from the whole display, never from the strip: the
+/// strip says where the pixels are, the display says what the geometry refers to.
+/// Both the creation path and the target switch build them this way, so the two
+/// paths cannot drift apart.
+fn strip_corner_cells(
+    display: &RECT,
+    strip: &RECT,
+    width: usize,
+    height: usize,
+) -> Vec<CornerCell> {
+    corner_cells(display, (strip.left, strip.top), width, height)
+}
+
 fn draw_strip(strip: &mut Strip, ring: &Ring, flow: i64) {
     let depth = BORDER_DEPTH as usize;
     let display = strip.display;
@@ -1182,14 +1214,32 @@ struct View {
 }
 
 impl View {
-    fn create() -> Result<Self> {
+    fn create(takeover: crate::takeover::TakeoverState, target: Option<&str>) -> Result<Self> {
         super::display::set_per_monitor_v2()?;
         let displays = super::display::enumerate()?;
-        let primary = displays.iter().find(|d| d.primary).unwrap_or(&displays[0]);
+        // The effect belongs to exactly one display. When the agent has named one,
+        // that is the display the HUD starts on; otherwise the primary display is
+        // the target until the agent says otherwise.
+        let chosen = target
+            .and_then(|id| displays.iter().find(|d| d.id() == id))
+            .or_else(|| displays.iter().find(|d| d.primary))
+            .unwrap_or(&displays[0]);
+        Self::create_for_target(takeover, chosen.physical, chosen.dpi_scale as f32)
+    }
+
+    /// Build the view for one target display.
+    ///
+    /// Only the target display gets band layers, so another display has none at
+    /// all and cannot show a frame of the effect.
+    fn create_for_target(
+        takeover: crate::takeover::TakeoverState,
+        target: RECT,
+        dpi_scale: f32,
+    ) -> Result<Self> {
         let mut strips = Vec::new();
         let mut rings = Vec::new();
-        for display in &displays {
-            let r = display.physical;
+        {
+            let r = target;
             rings.push(Ring::new(r));
             for (edge, area) in strip_areas(&r) {
                 let (w, h) = (
@@ -1201,12 +1251,12 @@ impl View {
                     canvas: Canvas::new(w, h),
                     edge,
                     display: r,
-                    corners: corner_cells(&r, (area.left, area.top), w, h),
+                    corners: strip_corner_cells(&r, &area, w, h),
                 });
             }
         }
-        let layout = Layout::new(primary.dpi_scale as f32);
-        let island_area = island_rect(&primary.physical, &layout);
+        let layout = Layout::new(dpi_scale);
+        let island_area = island_rect(&target, &layout);
         let shadow = Layer::new(island_area, false)?;
         let island = Layer::new(island_area, true)?;
         let pointer = Layer::new(rect(0, 0, POINTER_SIZE as i32, POINTER_SIZE as i32), false)?;
@@ -1233,8 +1283,8 @@ impl View {
             base_key: None,
             pointer,
             pointer_canvas: Canvas::new(POINTER_SIZE, POINTER_SIZE),
-            target_display: primary.physical,
-            takeover: crate::takeover::TakeoverState::Idle,
+            target_display: target,
+            takeover,
             layout,
             text: TextRenderer::new(),
             state: HudState::default(),
@@ -1269,8 +1319,16 @@ impl View {
     /// immediate: after this returns, only the new display carries the effect.
     fn set_target(&mut self, display_id: &str) -> Result<Value> {
         let entry = super::display::entry_for(display_id)?;
-        let area = entry.physical;
-        let layout = Layout::new(entry.dpi_scale as f32);
+        self.set_target_area(entry.physical, entry.dpi_scale as f32)?;
+        Ok(json!({"targetDisplay": entry.id()}))
+    }
+
+    /// Move the whole effect to another display of a known rectangle and scale.
+    ///
+    /// The band geometry is measured from the whole display, so this path and the
+    /// creation path build their corners the same way.
+    fn set_target_area(&mut self, area: RECT, dpi_scale: f32) -> Result<()> {
+        let layout = Layout::new(dpi_scale);
 
         // Old display: nothing may stay behind.
         for strip in &mut self.strips {
@@ -1293,7 +1351,7 @@ impl View {
                 canvas: Canvas::new(w, h),
                 edge,
                 display: area,
-                corners: corner_cells(&area, (strip_area.left, strip_area.top), w, h),
+                corners: strip_corner_cells(&area, &strip_area, w, h),
             });
         }
 
@@ -1326,7 +1384,7 @@ impl View {
         self.last_island = None;
         self.last_pointer = None;
         self.dirty = true;
-        Ok(json!({"targetDisplay": entry.id()}))
+        Ok(())
     }
 
     /// Record where the agent's takeover is, and repaint at once.
@@ -1494,6 +1552,12 @@ impl View {
         let key = pose_key(&self.pose);
         let now_ms = super::mono_ms();
         for ring in self.rings.iter_mut() {
+            // Only the target display is ever painted. A ring that belongs to another
+            // display must never reach the screen, not even for one frame: the effect
+            // belongs to exactly one display.
+            if ring.display != self.target_display {
+                continue;
+            }
             ring.ensure(key, &self.pose);
             let offset = flow_offset(now_ms, ring.perimeter as i64);
             let display = ring.display;
@@ -1863,18 +1927,21 @@ fn paint_island_base(
     if paused_icon {
         canvas.fill_polygon(
             &[
-                (px - 5.0 * scale, py - 7.0 * scale),
-                (px + 7.0 * scale, py),
-                (px - 5.0 * scale, py + 7.0 * scale),
+                (px - 4.5 * scale, py - 6.5 * scale),
+                (px + 6.5 * scale, py),
+                (px - 4.5 * scale, py + 6.5 * scale),
             ],
             BUTTON_INK,
             ink,
         );
     } else {
-        let bar = (4.0 * scale).round().max(2.0) as i32;
-        let tall = (14.0 * scale).round().max(4.0) as i32;
-        let gap = (5.0 * scale).round().max(2.0) as i32;
-        for offset in [-(gap + bar) / 2, (gap + bar) / 2 - bar] {
+        // Two clearly separate bars. The gap has to stay wide enough that the two
+        // bars never touch, or the pause sign reads as one thick line: at 125% a
+        // narrow gap leaves a single pixel between them and they merge visually.
+        let icon = crate::visual::pause_icon(scale);
+        let bar = icon.bar;
+        let tall = icon.tall;
+        for offset in icon.offsets() {
             canvas.fill_rounded_rect(
                 Rect {
                     x: px.round() as i32 + offset,
@@ -1910,7 +1977,7 @@ fn paint_island_base(
         (255, 255, 255),
         (30.0 * alpha) as u8,
     );
-    let side = (10.0 * scale).round().max(4.0) as i32;
+    let side = crate::visual::stop_icon_side(scale);
     canvas.fill_rounded_rect(
         Rect {
             x: sx.round() as i32 - side / 2,
@@ -2097,9 +2164,15 @@ fn paint_pointer(
     );
 }
 
-fn run(gate: Gate, rx: Receiver<Command>, ready: Sender<Result<()>>) {
+fn run(
+    gate: Gate,
+    rx: Receiver<Command>,
+    ready: Sender<Result<()>>,
+    takeover: crate::takeover::TakeoverState,
+    target: Option<&str>,
+) {
     UI_GATE.with(|slot| *slot.borrow_mut() = Some(gate.clone()));
-    let mut view = match View::create() {
+    let mut view = match View::create(takeover, target) {
         Ok(view) => view,
         Err(e) => {
             let _ = ready.send(Err(e));
@@ -2232,6 +2305,50 @@ mod tests {
                 control_at(layout, transform, cx.round() as i32, cy.round() as i32),
                 Some(action)
             );
+        }
+    }
+
+    /// The pause sign must be painted as two separate strokes.
+    ///
+    /// The rendered pixels are read back from the canvas: the button row must hold
+    /// exactly two ink runs with a gap of clear pixels between them. A single run
+    /// would mean the two bars merged into one thick line.
+    #[test]
+    fn the_pause_sign_is_painted_as_two_separate_strokes() {
+        for scale in [1.0_f32, 1.25, 1.5, 2.0] {
+            let layout = Layout::new(scale);
+            let transform = Transform::identity();
+            let canvas = painted_island(&layout, &transform, Mode::Active);
+            let cx = layout.pause.cx.round() as usize;
+            let row = layout.pause.cy.round() as usize;
+            // Sample the middle of the sign, where both bars are present.
+            let icon = crate::visual::pause_icon(scale);
+            let [left, right] = icon.offsets();
+            let bar_left = (cx as i32 + left) as usize;
+            let bar_right = (cx as i32 + right + icon.bar - 1) as usize;
+            let background = canvas.pixel(bar_left.saturating_sub(6), row);
+            // Count the ink runs between the two bar edges.
+            let mut runs = 0;
+            let mut previous_ink = false;
+            for x in bar_left..=bar_right {
+                let ink = differs_from(background, canvas.pixel(x, row));
+                if ink && !previous_ink {
+                    runs += 1;
+                }
+                previous_ink = ink;
+            }
+            assert_eq!(
+                runs, 2,
+                "at scale {scale} the pause sign must be two strokes, found {runs}"
+            );
+            // The clear pixels between them are real: the gap is not painted.
+            let gap_start = bar_left + icon.bar as usize;
+            for x in gap_start..(gap_start + icon.clear_gap as usize) {
+                assert!(
+                    !differs_from(background, canvas.pixel(x, row)),
+                    "at scale {scale} the gap pixel {x} must stay clear"
+                );
+            }
         }
     }
 
@@ -2511,6 +2628,270 @@ mod tests {
                         || pill.1 >= other.bottom,
                     "the pill overlaps a display that is not the target"
                 );
+            }
+        }
+    }
+
+    /// Only the target display carries any part of the effect.
+    ///
+    /// Every layer the takeover paints is counted per display: the four band
+    /// strips and the island pill. A non-target display must have none of them,
+    /// so the effect can never appear on two screens at once.
+    #[test]
+    fn only_the_target_display_carries_the_effect() {
+        let displays = [
+            rect(0, 0, 1920, 1080),
+            rect(1920, 0, 3840, 1080),
+            rect(3840, 0, 5760, 1080),
+        ];
+        for target_index in 0..displays.len() {
+            let target = displays[target_index];
+            let layout = Layout::new(1.25);
+            let strips: Vec<RECT> = target_strips(&target).iter().map(|(_, r)| *r).collect();
+            let island = island_rect(&target, &layout);
+            let pill = rect(
+                island.left + layout.pill.x,
+                island.top + layout.pill.y,
+                island.left + layout.pill.x + layout.pill.w,
+                island.top + layout.pill.y + layout.pill.h,
+            );
+            for (index, display) in displays.iter().enumerate() {
+                let overlaps = |area: &RECT| {
+                    area.left < display.right
+                        && area.right > display.left
+                        && area.top < display.bottom
+                        && area.bottom > display.top
+                };
+                let strip_count = strips.iter().filter(|s| overlaps(s)).count();
+                let island_count = usize::from(overlaps(&pill));
+                if index == target_index {
+                    assert_eq!(
+                        strip_count, 4,
+                        "the target display must carry all four band strips"
+                    );
+                    assert_eq!(island_count, 1, "the target display must carry the island");
+                } else {
+                    assert_eq!(
+                        strip_count, 0,
+                        "a non-target display must carry no band strip"
+                    );
+                    assert_eq!(island_count, 0, "a non-target display must carry no island");
+                }
+            }
+        }
+    }
+
+    /// The corner cells must fade inward, not stay at full strength.
+    ///
+    /// The depth of a corner cell is its distance to the nearest display edge, and
+    /// the band profile reads it as the glow strength: a deeper cell is dimmer. The
+    /// cells along the inner rows of the top band therefore run from the bright core
+    /// out to transparent. Measured from the strip rectangle instead of the display,
+    /// the distance to the bottom edge is tiny everywhere, so every cell would sit
+    /// at depth zero and the fade would become a hard edge.
+    #[test]
+    fn the_corner_cells_fade_inward_instead_of_staying_solid() {
+        let display = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        let profile = strip_profile(1.0, 1.0, 0.0);
+        let core = crate::visual::BORDER_CORE as usize;
+        for edge in [Edge::Top, Edge::Bottom] {
+            let area = match edge {
+                Edge::Top => RECT {
+                    left: 0,
+                    top: 0,
+                    right: 1920,
+                    bottom: 28,
+                },
+                _ => RECT {
+                    left: 0,
+                    top: 1052,
+                    right: 1920,
+                    bottom: 1080,
+                },
+            };
+            // The cells come from the view that the creation path builds, so a
+            // strip rectangle there would show up here.
+            let view =
+                View::create_for_target(crate::takeover::TakeoverState::Active, display, 1.0)
+                    .expect("the view must start");
+            let strip = view
+                .strips
+                .iter()
+                .find(|s| s.edge == edge)
+                .expect("the view must carry the strip");
+            let cells = &strip.corners;
+            assert!(!cells.is_empty(), "the {edge:?} strip must have corners");
+            let deepest = cells.iter().map(|c| c.depth).max().expect("a depth");
+            let shallowest = cells.iter().map(|c| c.depth).min().expect("a depth");
+            assert_eq!(
+                shallowest, 0,
+                "the cell on the display edge must sit at depth zero"
+            );
+            // The corner block is 28 by 28, so the deepest cell of the top band is
+            // 27 steps from the display edge: the fade must reach the whole depth
+            // of the glow, not stop at the edge of the solid core.
+            assert!(
+                deepest > core,
+                "the {edge:?} corners must reach the deep part of the band, got {deepest}"
+            );
+            // The profile is the visible strength: the solid core is the bright
+            // part, and every cell deeper than it fades further.
+            let bright = profile[shallowest];
+            let dim = profile[deepest.min(profile.len() - 1)];
+            assert!(
+                dim < bright,
+                "the {edge:?} corners must fade: depth {deepest} is {dim}, depth {shallowest} is {bright}"
+            );
+            // Past the solid core the strength must fall away step by step, so the
+            // inward fade of the band is a gradient and not a hard edge.
+            let mut previous = profile[core];
+            for (depth, value) in profile.iter().enumerate().skip(core + 1) {
+                assert!(
+                    *value <= previous,
+                    "the {edge:?} glow must fall away: depth {depth} is {value} after {previous}"
+                );
+                previous = *value;
+            }
+            assert!(
+                previous < profile[core],
+                "the {edge:?} corners must fade to transparent at the deep end"
+            );
+            // The perimeter positions come from the whole display, so they are
+            // measured against its full width and height. A strip rectangle
+            // shortens that height by the depth of the band, and every corner
+            // would sit at another place along the band.
+            let perimeter = 2 * (display.right - display.left) + 2 * (display.bottom - display.top);
+            let w = (area.right - area.left) as usize;
+            let h = (area.bottom - area.top) as usize;
+            let display_reference = corner_cells(&display, (area.left, area.top), w, h);
+            assert_eq!(
+                cells.len(),
+                display_reference.len(),
+                "the {edge:?} corners must be measured from the whole display"
+            );
+            for (index, (cell, expected)) in cells.iter().zip(display_reference.iter()).enumerate()
+            {
+                assert_eq!(
+                    cell.near, expected.near,
+                    "the {edge:?} corner {index} must sit at the perimeter position of the whole display"
+                );
+                assert_eq!(
+                    cell.far, expected.far,
+                    "the {edge:?} corner {index} must sit at the perimeter position of the whole display"
+                );
+                assert!(
+                    cell.near >= 0 && cell.near < perimeter as i64,
+                    "the {edge:?} corner position {} must sit on the display perimeter",
+                    cell.near
+                );
+                assert!(
+                    cell.far >= 0 && cell.far < perimeter as i64,
+                    "the {edge:?} corner position {} must sit on the display perimeter",
+                    cell.far
+                );
+            }
+            // The cells of the corner block reach the deep part of the glow, so the
+            // corner really is a gradient over its whole height.
+            let deep_cells = cells.iter().filter(|c| c.depth > core).count();
+            assert!(
+                deep_cells > 0,
+                "the {edge:?} corners must reach into the fading part of the band"
+            );
+        }
+    }
+
+    /// The creation path and the target switch must draw the same corners.
+    ///
+    /// The corners are measured from the whole display, never from the strip: the
+    /// strip says where the pixels are, the display says what the geometry refers
+    /// to. A strip rectangle here changes the depth of every corner cell and the
+    /// perimeter position of every one of them, which turns the inward fade of the
+    /// band into a hard edge.
+    #[test]
+    fn the_creation_path_and_the_target_switch_agree_on_the_corners() {
+        for dpi in [1.0_f32, 1.25] {
+            let display = RECT {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1080,
+            };
+            let other = RECT {
+                left: 1920,
+                top: 0,
+                right: 3840,
+                bottom: 1080,
+            };
+            let created =
+                View::create_for_target(crate::takeover::TakeoverState::Active, display, dpi)
+                    .expect("the view must start");
+            let mut switched =
+                View::create_for_target(crate::takeover::TakeoverState::Active, other, dpi)
+                    .expect("the view must start");
+            switched
+                .set_target_area(display, dpi)
+                .expect("the switch must work");
+            for edge in [Edge::Top, Edge::Bottom] {
+                let made = created
+                    .strips
+                    .iter()
+                    .find(|s| s.edge == edge)
+                    .expect("the created view must carry the strip");
+                let moved = switched
+                    .strips
+                    .iter()
+                    .find(|s| s.edge == edge)
+                    .expect("the switched view must carry the strip");
+                assert!(
+                    !made.corners.is_empty(),
+                    "the {edge:?} strip must have corner cells"
+                );
+                // The reference: the corners measured from the whole display.
+                let reference = corner_cells(
+                    &display,
+                    (made.layer.rect.left, made.layer.rect.top),
+                    made.canvas.width,
+                    made.canvas.height,
+                );
+                assert_eq!(
+                    reference.len(),
+                    made.corners.len(),
+                    "the {edge:?} corners must be measured from the whole display"
+                );
+                assert_eq!(
+                    reference.len(),
+                    moved.corners.len(),
+                    "the {edge:?} corners must be measured from the whole display"
+                );
+                for (index, (cell, expected)) in
+                    made.corners.iter().zip(reference.iter()).enumerate()
+                {
+                    assert_eq!(cell.at, expected.at, "{edge:?} corner {index} position");
+                    assert_eq!(cell.depth, expected.depth, "{edge:?} corner {index} depth");
+                    assert_eq!(cell.near, expected.near, "{edge:?} corner {index} near");
+                    assert_eq!(cell.far, expected.far, "{edge:?} corner {index} far");
+                    assert_eq!(
+                        cell.weight, expected.weight,
+                        "{edge:?} corner {index} weight"
+                    );
+                }
+                for (index, (cell, expected)) in
+                    moved.corners.iter().zip(reference.iter()).enumerate()
+                {
+                    assert_eq!(cell.at, expected.at, "{edge:?} corner {index} position");
+                    assert_eq!(cell.depth, expected.depth, "{edge:?} corner {index} depth");
+                    assert_eq!(cell.near, expected.near, "{edge:?} corner {index} near");
+                    assert_eq!(cell.far, expected.far, "{edge:?} corner {index} far");
+                    assert_eq!(
+                        cell.weight, expected.weight,
+                        "{edge:?} corner {index} weight"
+                    );
+                }
             }
         }
     }

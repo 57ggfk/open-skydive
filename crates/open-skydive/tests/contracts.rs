@@ -33,6 +33,7 @@ fn every_tool_has_ordered_seven_sections_and_known_errors() {
         "session_visual_update",
         "takeover_control",
         "takeover_target",
+        "takeover_status",
         "display_list",
     ]
     .into_iter()

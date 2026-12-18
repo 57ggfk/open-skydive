@@ -6,8 +6,8 @@
 //! of its own turns, and to end it only when it judges the work is done.
 //!
 //! Nothing here runs on a timer. The takeover ends only because the agent asked,
-//! because a human pressed the island button, or because the session was closed or
-//! terminated.
+//! a human pressed the island's terminate button, or the session was terminated.
+//! Ordinary session close does not end the takeover.
 use crate::types::{ErrorCode, Result, SkydiveError};
 use serde::{Deserialize, Serialize};
 
@@ -116,10 +116,29 @@ impl Takeover {
         Ok(())
     }
 
-    /// Force the takeover closed because the session went away.
+    /// A session was closed by the agent.
     ///
-    /// This is the only path that ends a takeover without the agent asking, and it
-    /// exists so no effect is ever left on screen with no session behind it.
+    /// Closing a session ends that piece of work; it does not end the takeover. An
+    /// agent that opens a session, acts and closes it must not make the effect flash on
+    /// and off for the whole job.
+    pub fn session_closed(&mut self) {}
+
+    /// A new session was opened. The takeover is already where the agent left it.
+    pub fn session_opened(&mut self) {}
+
+    /// A session was terminated, which cannot be resumed. No effect may outlive it.
+    pub fn session_terminated(&mut self) {
+        self.force_end();
+    }
+
+    /// A human pressed the stop button on the island. This wins over the agent.
+    pub fn human_stopped(&mut self) {
+        self.force_end();
+    }
+    /// Force the takeover closed because the session was terminated or a human stopped it.
+    ///
+    /// Ordinary session close must not call this: the takeover deliberately outlives
+    /// individual work sessions.
     pub fn force_end(&mut self) {
         if self.state.shows_effect() {
             self.state = TakeoverState::Ended;
@@ -252,11 +271,123 @@ mod mode_tests {
             );
         }
     }
+
+    /// A finished takeover stays finished when a later session is opened.
+    ///
+    /// The takeover outlives any single session, so a new session must not revive an
+    /// effect the agent already ended. Only another explicit start may bring it back.
+    #[test]
+    fn an_ended_takeover_is_not_revived_by_a_new_session() {
+        for session in ["ACTIVE", "PAUSED", "DRY_RUN"] {
+            assert_eq!(
+                takeover_mode(TakeoverState::Ended, session, false),
+                Mode::Hidden,
+                "a finished takeover must stay hidden in a {session} session"
+            );
+        }
+    }
+
+    /// A paused takeover stays paused when the next session is opened.
+    #[test]
+    fn a_paused_takeover_stays_paused_in_a_new_session() {
+        assert_eq!(
+            takeover_mode(TakeoverState::Paused, "ACTIVE", false),
+            Mode::Paused
+        );
+    }
+
+    /// A running takeover keeps its effect across a session boundary.
+    #[test]
+    fn a_running_takeover_stays_visible_in_a_new_session() {
+        assert_eq!(
+            takeover_mode(TakeoverState::Active, "ACTIVE", false),
+            Mode::Active
+        );
+    }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// A takeover is the agent's claim on the screen, not a property of one session.
+    ///
+    /// An agent that works the ordinary way opens a session, does a piece of work and
+    /// closes it, then opens the next one. If closing a session took the effect down,
+    /// the user would see the takeover flash on and off for the whole job, which is
+    /// exactly what "the takeover must stay up for the whole job" forbids.
+    #[test]
+    fn a_takeover_survives_a_session_being_closed_and_opened_again() {
+        let mut takeover = Takeover::new();
+        takeover.start("display-a").unwrap();
+
+        // The agent finishes one piece of work and closes its session.
+        takeover.session_closed();
+        assert_eq!(
+            takeover.state(),
+            TakeoverState::Active,
+            "closing a session must not take the takeover effect off the screen"
+        );
+        assert_eq!(takeover.target(), Some("display-a"));
+
+        // The next piece of work opens a fresh session; the effect is already there.
+        takeover.session_opened();
+        assert_eq!(takeover.state(), TakeoverState::Active);
+        assert_eq!(takeover.target(), Some("display-a"));
+        assert!(takeover.state().shows_effect());
+    }
+
+    /// Only the things the user can see end a takeover: the agent's own end, a human
+    /// pressing the island button, or the session being terminated rather than closed.
+    #[test]
+    fn only_an_explicit_end_a_human_button_or_a_termination_takes_it_down() {
+        let mut agent_ended = Takeover::new();
+        agent_ended.start("display-a").unwrap();
+        agent_ended.session_closed();
+        agent_ended.end().unwrap();
+        assert_eq!(agent_ended.state(), TakeoverState::Ended);
+
+        let mut terminated = Takeover::new();
+        terminated.start("display-a").unwrap();
+        terminated.session_terminated();
+        assert_eq!(
+            terminated.state(),
+            TakeoverState::Ended,
+            "a terminated session cannot leave an effect behind"
+        );
+
+        let mut human = Takeover::new();
+        human.start("display-a").unwrap();
+        human.session_closed();
+        human.human_stopped();
+        assert_eq!(
+            human.state(),
+            TakeoverState::Ended,
+            "a human pressing the island button wins over the agent"
+        );
+    }
+
+    /// A paused takeover survives a session change too, and stays paused.
+    #[test]
+    fn a_paused_takeover_survives_a_session_change() {
+        let mut takeover = Takeover::new();
+        takeover.start("display-a").unwrap();
+        takeover.pause().unwrap();
+        takeover.session_closed();
+        assert_eq!(takeover.state(), TakeoverState::Paused);
+        takeover.session_opened();
+        assert_eq!(takeover.state(), TakeoverState::Paused);
+        assert!(takeover.state().shows_effect());
+    }
+
+    /// An agent that never started a takeover is still unaffected by session changes.
+    #[test]
+    fn an_idle_takeover_is_unaffected_by_session_changes() {
+        let mut takeover = Takeover::new();
+        takeover.session_closed();
+        takeover.session_opened();
+        assert_eq!(takeover.state(), TakeoverState::Idle);
+        assert!(!takeover.state().shows_effect());
+    }
     fn started() -> Takeover {
         let mut takeover = Takeover::new();
         takeover.start("\\\\.\\DISPLAY7").unwrap();
@@ -378,10 +509,9 @@ mod tests {
         assert_eq!(idle.state(), TakeoverState::Idle);
     }
 
-    /// Closing the session takes the takeover down with it, so no effect is left
-    /// behind with no session to answer for it.
+    /// Force-ending a takeover clears its visible state without changing idle state.
     #[test]
-    fn closing_the_session_forces_the_takeover_closed() {
+    fn force_end_clears_a_running_or_paused_takeover() {
         let mut takeover = started();
         takeover.force_end();
         assert_eq!(takeover.state(), TakeoverState::Ended);

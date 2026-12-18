@@ -2,10 +2,11 @@
 //! transitions and frame budgets. Everything here is pure, so the drawing code in
 //! `windows/hud.rs` and the hit test in the window procedure read the same numbers.
 use open_skydive::visual::{
-    ACCENT, ACCENT_HI, BORDER_CORE, BORDER_DEPTH, CYAN, HudState, INK, ISLAND_ALPHA, ISLAND_BOTTOM,
-    ISLAND_TOP, LUT_LEN, Layout, Mode, PAUSED, STOP, STOP_TEXT, Transform, band_profile,
-    border_interval_ms, border_lut, control_at, flow_offset, glow_profile, island_interval_ms,
-    mode_for, motion, perimeter_index, pointer_interval_ms, steady, strip_profile, transition_ms,
+    ACCENT, ACCENT_HI, BORDER_CORE, BORDER_DEPTH, BUTTON_RADIUS, CYAN, HudState, INK, ISLAND_ALPHA,
+    ISLAND_BOTTOM, ISLAND_TOP, LUT_LEN, Layout, Mode, PAUSED, PILL_HEIGHT, PILL_WIDTH, Rect, STOP,
+    STOP_TEXT, Transform, band_profile, border_interval_ms, border_lut, control_at, flow_offset,
+    glow_profile, island_interval_ms, mode_for, motion, pause_icon, perimeter_index,
+    pointer_interval_ms, steady, stop_icon_side, strip_profile, transition_ms,
 };
 use serde_json::json;
 
@@ -90,6 +91,157 @@ fn hit_area_matches_the_drawn_button_in_every_state_and_transition() {
         }
     }
     assert!(checked > 100, "the sweep must cover every transition");
+}
+
+/// The pause sign must read as two bars, not one thick line, at every scale.
+///
+/// The bars are separated by a clear gap, so no amount of antialiasing can merge
+/// them into a single stroke. Both the 100% and the 125% layouts are checked,
+/// because a gap that is narrow enough at 100% can still collapse at 125%.
+#[test]
+fn the_pause_sign_is_two_separated_bars_at_every_scale() {
+    for scale in [1.0, 1.25] {
+        let icon = pause_icon(scale);
+        let [left, right] = icon.offsets();
+        assert!(
+            icon.clear_gap >= 2,
+            "at {scale} the two bars must keep a clear gap, got {}",
+            icon.clear_gap
+        );
+        assert!(
+            right - left - icon.bar == icon.clear_gap,
+            "at {scale} the painted bars must not overlap"
+        );
+        assert!(
+            icon.bar >= 2 && icon.tall >= 5,
+            "at {scale} each bar must be thick enough to see"
+        );
+        let layout = Layout::new(scale);
+        let half = (2 * icon.bar + icon.clear_gap) as f32 / 2.0;
+        assert!(
+            half <= layout.pause.r,
+            "at {scale} the pause sign must fit inside its button"
+        );
+    }
+}
+
+/// The stop sign keeps the same visual weight as the pause sign.
+#[test]
+fn the_stop_sign_keeps_the_same_visual_weight() {
+    for scale in [1.0, 1.25] {
+        let icon = pause_icon(scale);
+        let side = stop_icon_side(scale);
+        assert!(side >= 4, "at {scale} the stop square must be visible");
+        assert!(
+            side <= icon.tall,
+            "at {scale} the stop square must not outgrow the pause bars"
+        );
+    }
+}
+
+/// The island is a compact strip: the pill and its buttons must be clearly smaller
+/// than the wide banner they replaced, while still holding everything it shows.
+#[test]
+fn the_island_is_a_compact_strip() {
+    for scale in [1.0, 1.25] {
+        let layout = Layout::new(scale);
+        assert_eq!(
+            layout.pill.w,
+            (PILL_WIDTH * scale).round() as i32,
+            "the pill width follows the constant at {scale}"
+        );
+        assert_eq!(
+            layout.pill.h,
+            (PILL_HEIGHT * scale).round() as i32,
+            "the pill height follows the constant at {scale}"
+        );
+        assert!(
+            layout.pill.w <= (PILL_WIDTH * scale).round() as i32,
+            "at {scale} the pill must stay a strip, got {}",
+            layout.pill.w
+        );
+        assert!(
+            layout.pill.w * 100 <= 45 * (1920 * scale as i32).max(1),
+            "at {scale} the pill must not take half the screen width"
+        );
+        assert_eq!(
+            layout.pause.r,
+            BUTTON_RADIUS * scale,
+            "the button radius follows the constant at {scale}"
+        );
+        assert!(layout.text.x > layout.word.x + layout.word.w - 1);
+        assert!(layout.text.x + layout.text.w <= layout.pause.cx as i32 - layout.pause.r as i32);
+        assert!(layout.mark.cx + layout.mark.r < layout.dot.cx);
+    }
+}
+
+/// The island stays fully on its display and horizontally centred there.
+///
+/// The smaller pill must not move off centre or leave the screen, at any scale.
+#[test]
+fn the_island_stays_centred_and_inside_its_display() {
+    for scale in [1.0_f32, 1.25, 1.5, 2.0] {
+        for display in [
+            Rect {
+                x: 0,
+                y: 0,
+                w: 1920,
+                h: 1080,
+            },
+            Rect {
+                x: 1920,
+                y: 0,
+                w: 3840,
+                h: 1080,
+            },
+            Rect {
+                x: -1920,
+                y: 0,
+                w: 0,
+                h: 1080,
+            },
+        ] {
+            let layout = Layout::new(scale);
+            let pill_x = display.x + ((display.w - layout.pill.w) / 2);
+            if display.w >= layout.pill.w {
+                assert!(
+                    pill_x >= display.x,
+                    "at {scale} the pill must not leave the left edge of the display"
+                );
+                assert!(
+                    pill_x + layout.pill.w <= display.x + display.w,
+                    "at {scale} the pill must not leave the right edge of the display"
+                );
+            }
+            let centre = pill_x as f32 + layout.pill.w as f32 / 2.0;
+            let display_centre = display.x as f32 + display.w as f32 / 2.0;
+            assert!(
+                (centre - display_centre).abs() <= 1.0,
+                "at {scale} the pill must stay horizontally centred"
+            );
+        }
+    }
+}
+
+/// The agent text is clipped to the space the layout gives it, so a long message
+/// can never overflow the pill.
+#[test]
+fn the_agent_text_never_overflows_the_pill() {
+    for scale in [1.0, 1.25] {
+        let layout = Layout::new(scale);
+        assert!(
+            layout.text.w > 8,
+            "at {scale} the agent text must still have room"
+        );
+        assert!(
+            layout.text.x + layout.text.w <= layout.pill.x + layout.pill.w,
+            "at {scale} the agent text must stay inside the pill"
+        );
+        assert!(
+            layout.text.y + layout.text.h <= layout.pill.y + layout.pill.h,
+            "at {scale} the agent text must stay inside the pill vertically"
+        );
+    }
 }
 
 #[test]
