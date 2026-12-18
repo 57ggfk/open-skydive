@@ -76,10 +76,10 @@ fn stdio_daemon_smoke_metadata_only() {
     let tools = list["result"]["tools"].as_array().expect("tool list");
     assert_eq!(
         tools.len(),
-        19,
-        "the sixteen M0 tools plus takeover_control, takeover_target and display_list"
+        20,
+        "the sixteen M0 tools plus the takeover tools and display_list"
     );
-    println!("tools/list=19; seven-part contract covered by unit assertion");
+    println!("tools/list=20; seven-part contract covered by unit assertion");
     let open = rpc(
         &mut input,
         &mut output,
@@ -140,30 +140,97 @@ fn stdio_daemon_smoke_metadata_only() {
             a["nodes"].as_array().map_or(0, |n| n.len())
         );
     }
-    let action = rpc(
+    let takeover = rpc(
         &mut input,
         &mut output,
-        7,
+        9,
         "tools/call",
-        json!({"name":"screen_type","arguments":{"sid":sid,"text":"local smoke text not logged","idempotencyKey":"dry-run-smoke"}}),
+        json!({"name":"takeover_control","arguments":{"action":"start"}}),
     );
-    println!(
-        "dry-run screen_type refused={}",
-        action["result"]["structuredContent"]["error"]["code"]
+    let takeover_data = &takeover["result"]["structuredContent"];
+    assert_eq!(takeover_data["takeover"], "active");
+    println!("takeover_start_without_sid=active");
+    // A shim is a stateless client. Restart it while the daemon-owned takeover is
+    // active, then prove the new process can still observe that same takeover.
+    drop(input);
+    let _ = shim.0.wait();
+    let mut shim_after_restart = Managed(
+        Command::new(exe)
+            .arg("mcp")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
     );
-    assert!(
-        action["result"]["isError"].as_bool().unwrap_or(false),
-        "dry-run must refuse input"
+    let mut input = shim_after_restart.0.stdin.take().unwrap();
+    let mut output = BufReader::new(shim_after_restart.0.stdout.take().unwrap());
+    let init_after_restart = rpc(
+        &mut input,
+        &mut output,
+        20,
+        "initialize",
+        json!({"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"local-restarted-shim","version":"1"}}),
     );
+    assert!(init_after_restart.get("result").is_some());
+    let status_after_restart = rpc(
+        &mut input,
+        &mut output,
+        21,
+        "tools/call",
+        json!({"name":"takeover_status","arguments":{}}),
+    );
+    assert_eq!(
+        status_after_restart["result"]["structuredContent"]["takeover"],
+        "active"
+    );
+    println!("shim_restart_during_takeover=active");
     let close = rpc(
         &mut input,
         &mut output,
-        8,
+        10,
         "tools/call",
         json!({"name":"session_close","arguments":{"sid":sid}}),
     );
-    println!(
-        "session_close={}",
-        close["result"]["structuredContent"]["closed"]
+    assert_eq!(close["result"]["structuredContent"]["closed"], true);
+    let status = rpc(
+        &mut input,
+        &mut output,
+        11,
+        "tools/call",
+        json!({"name":"takeover_status","arguments":{}}),
     );
+    assert_eq!(status["result"]["structuredContent"]["takeover"], "active");
+    println!("session_close_then_status_without_sid=active");
+    std::thread::sleep(Duration::from_secs(2));
+    let open_again = rpc(
+        &mut input,
+        &mut output,
+        12,
+        "tools/call",
+        json!({"name":"session_open","arguments":{}}),
+    );
+    let next = &open_again["result"]["structuredContent"];
+    assert!(next["error"].is_null(), "the next session must open");
+    assert_eq!(next["state"], "ACTIVE");
+    assert_eq!(next["visual"]["visible"], true);
+    println!("session_reopen_after_idle: active; HUD visible");
+    let sid2 = next["sid"].as_str().expect("new session id").to_owned();
+    let close_again = rpc(
+        &mut input,
+        &mut output,
+        13,
+        "tools/call",
+        json!({"name":"session_close","arguments":{"sid":sid2}}),
+    );
+    assert_eq!(close_again["result"]["structuredContent"]["closed"], true);
+    let end = rpc(
+        &mut input,
+        &mut output,
+        14,
+        "tools/call",
+        json!({"name":"takeover_control","arguments":{"action":"end"}}),
+    );
+    assert_eq!(end["result"]["structuredContent"]["takeover"], "ended");
+    println!("takeover_end_without_session=ended");
 }

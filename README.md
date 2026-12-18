@@ -15,7 +15,7 @@ Open Skydive 是一个开源的实时电脑操作界面：让 AI agent 持续观
 - **不绑定 agent**：任何 AI agent 都可以接入；仓库内提供 MCP stdio server 与配套 [Open Skydive skill](skills/open-skydive/SKILL.md)。
 - **对话即授权**：会话由 agent 打开即具备驱动能力，界面上没有授权卡或倒计时；授权在 agent 与用户的自然语言对话里完成，产品只记录会话模式与已获得的确认。真人键鼠输入默认不暂停会话（可显式开启 `pauseOnHumanInput`）。
 - **运行态可视化**：接管时显示持续动画边框、AI 指针图标与状态岛（可更新文案、带可点击的暂停/终止按钮）；抓屏默认排除自身可视化，仅在每次显式 `includeOverlay` 时包含。暂停后可恢复：agent 调 `session_control(action=resume)`，或由人点击状态岛上的 Resume 按钮；终止不可恢复。
-- **接管由 agent 显式开启与结束**：agent 用 `takeover_control` 开启接管特效，特效随后常驻，跨多轮工具调用与多轮 agent 回合都不中断，单步动作不会收起它；由 agent 自己决定何时暂停或结束。没有自动超时，也不会自动恢复。
+- **接管由 agent 显式开启与结束**：agent 用 `takeover_control` 开启接管特效，特效随后常驻，跨多轮工具调用、多轮 agent 回合、`session_close` / `session_open` 边界与空闲间隔都不中断；session close 只暂停并废止旧租约，native/HUD 与共享 Gate 保留，下一 session 复用。`takeover_control` / `takeover_status` 无需 sid，因此无 session 时也可结束或查询。没有自动超时，也不会自动恢复。
 - **多屏跟随**：特效只画在 agent 指定的那块屏上，可用 `takeover_target` 随时切换，旧屏立即撤掉、新屏立即出现；`display_list` 列出每块屏的标识、分辨率、缩放与虚拟桌面坐标。
 
 ## 快速开始

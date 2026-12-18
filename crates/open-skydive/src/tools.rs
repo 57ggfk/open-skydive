@@ -283,12 +283,12 @@ pub fn all() -> Vec<ToolDef> {
         "- You only want to change the island text or the AI pointer position: use session_visual_update; it does not start or end a takeover.\n- You want to stop driving the machine itself: use session_control; it governs the session, not the effect.",
         "Local state transition; the effect is already visible one transition later.",
         "Metadata only; no frame pixels and no input text.",
-        "E_NOT_AUTHORIZED, E_INVALID_REQUEST, E_PLATFORM_UNSUPPORTED, E_PATH_UNAVAILABLE, E_TARGET_NOT_FOUND.",
-        "No automatic timeout: the effect never ends on its own, not after a quiet period and not when an action finishes. Only your own end, a human pressing pause or terminate on the island, session_control(terminate) or session_close takes it down. pause is only legal while running; resume only while paused; end only while the effect is on screen. An ended takeover may be started again. displayId defaults to the primary display and must name an attached display.",
-        "An open native session.",
+        "E_INVALID_REQUEST, E_PLATFORM_UNSUPPORTED, E_PATH_UNAVAILABLE, E_TARGET_NOT_FOUND.",
+        "No automatic timeout: the effect never ends on its own, not after a quiet period and not when an action finishes. Closing a session does not take it down either, because a job spans many sessions. Only your own end, a human pressing pause or terminate on the island, or session_control(terminate) takes it down. pause is only legal while running; resume only while paused; end only while the effect is on screen. An ended takeover may be started again. displayId defaults to the primary display and must name an attached display.",
+        "A native adapter that initialized. No session is required: the takeover outlives any single session, so it can be ended when no session is open.",
         object(
-            json!({"sid":{"type":"string"},"action":{"type":"string","enum":["start","pause","resume","end"],"description":"start shows the effect and keeps it on screen; pause suspends it; resume continues a paused takeover; end takes it off the screen."},"displayId":{"type":"string","description":"Display to show the effect on when action is start. Defaults to the primary display; take the token from display_list."}}),
-            &["sid","action"],
+            json!({"action":{"type":"string","enum":["start","pause","resume","end"],"description":"start shows the effect and keeps it on screen; pause suspends it; resume continues a paused takeover; end takes it off the screen."},"displayId":{"type":"string","description":"Display to show the effect on when action is start. Defaults to the primary display; take the token from display_list."}}),
+            &["action"],
         ),
     ));
     v.push(def(
@@ -298,13 +298,25 @@ pub fn all() -> Vec<ToolDef> {
         "- No takeover is running yet: start one with takeover_control(action=start).\n- You want to find out which displays exist: use display_list.",
         "Local state transition; the move is immediate.",
         "Metadata only.",
-        "E_NOT_AUTHORIZED, E_INVALID_REQUEST, E_PLATFORM_UNSUPPORTED, E_PATH_UNAVAILABLE, E_TARGET_NOT_FOUND.",
+        "E_INVALID_REQUEST, E_PLATFORM_UNSUPPORTED, E_PATH_UNAVAILABLE, E_TARGET_NOT_FOUND.",
         "The displayId must name an attached display, taken from display_list; an unknown id is refused and the effect stays where it was. A running or paused takeover keeps its own state across the switch. The AI pointer is dropped on a switch, so send session_visual_update again for the new display; pointerX and pointerY are physical screen pixels and must lie on the new target display. screen_click keeps its own displayId and is not affected by this tool.",
-        "An open native session with a running takeover.",
+        "A native adapter that initialized and a running takeover. No session is required.",
         object(
-            json!({"sid":{"type":"string"},"displayId":{"type":"string","description":"Display token from display_list."}}),
-            &["sid","displayId"],
+            json!({"displayId":{"type":"string","description":"Display token from display_list."}}),
+            &["displayId"],
         ),
+    ));
+    v.push(def(
+        "takeover_status",
+        "Report the takeover effect's own state and the display it is drawn on. The takeover is independent of any session: it stays up while the agent opens and closes sessions, so this answers it without one.",
+        "- You need to know whether the takeover effect is still on screen, or which display carries it, before deciding to pause, resume, switch or end it.\n- You closed your session and still need to know what the effect is doing.",
+        "- You want the session state instead -> use session_status.\n- You want to change the takeover -> use takeover_control or takeover_target.",
+        "Local state lookup.",
+        "Metadata only.",
+        "E_INVALID_REQUEST.",
+        "Reports the takeover alone; it says nothing about whether the agent may drive the machine, which is session_status. The effect outlives any single session, so this works with no session open.",
+        "None.",
+        object(json!({}), &[]),
     ));
     v.push(def(
         "display_list",

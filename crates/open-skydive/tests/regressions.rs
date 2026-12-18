@@ -46,11 +46,18 @@ fn screen_grab_schema_requires_sid() {
     );
 
     // The same contract holds for every session-scoped tool; only the
-    // session-independent tools may omit sid.
+    // session-independent tools may omit sid. The takeover tools are session-independent
+    // on purpose: a takeover outlives any single session, so it must be drivable, and
+    // above all endable, when no session is open.
     for tool in &tools {
         if matches!(
             tool.name.as_str(),
-            "session_open" | "path_capabilities" | "display_list"
+            "session_open"
+                | "path_capabilities"
+                | "display_list"
+                | "takeover_control"
+                | "takeover_target"
+                | "takeover_status"
         ) {
             continue;
         }
