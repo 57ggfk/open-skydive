@@ -1875,18 +1875,21 @@ fn paint_island_base(
     if paused_icon {
         canvas.fill_polygon(
             &[
-                (px - 5.0 * scale, py - 7.0 * scale),
-                (px + 7.0 * scale, py),
-                (px - 5.0 * scale, py + 7.0 * scale),
+                (px - 4.5 * scale, py - 6.5 * scale),
+                (px + 6.5 * scale, py),
+                (px - 4.5 * scale, py + 6.5 * scale),
             ],
             BUTTON_INK,
             ink,
         );
     } else {
-        let bar = (4.0 * scale).round().max(2.0) as i32;
-        let tall = (14.0 * scale).round().max(4.0) as i32;
-        let gap = (5.0 * scale).round().max(2.0) as i32;
-        for offset in [-(gap + bar) / 2, (gap + bar) / 2 - bar] {
+        // Two clearly separate bars. The gap has to stay wide enough that the two
+        // bars never touch, or the pause sign reads as one thick line: at 125% a
+        // narrow gap leaves a single pixel between them and they merge visually.
+        let icon = crate::visual::pause_icon(scale);
+        let bar = icon.bar;
+        let tall = icon.tall;
+        for offset in icon.offsets() {
             canvas.fill_rounded_rect(
                 Rect {
                     x: px.round() as i32 + offset,
@@ -1922,7 +1925,7 @@ fn paint_island_base(
         (255, 255, 255),
         (30.0 * alpha) as u8,
     );
-    let side = (10.0 * scale).round().max(4.0) as i32;
+    let side = crate::visual::stop_icon_side(scale);
     canvas.fill_rounded_rect(
         Rect {
             x: sx.round() as i32 - side / 2,
